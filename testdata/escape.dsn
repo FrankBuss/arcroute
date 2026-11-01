@@ -1,0 +1,92 @@
+(pcb escape
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property
+        (index 0)
+      )
+    )
+    (layer B.Cu
+      (type signal)
+      (property
+        (index 1)
+      )
+    )
+    (boundary
+      (path pcb 0  0 0  6000 0  6000 -4000  0 -4000  0 0)
+    )
+    (via "Via[0-1]_700:350_um")
+    (rule
+      (width 200)
+      (clearance 150)
+      (clearance 127 (type wire_wire))
+      (clearance 127 (type smd_wire))
+      (clearance 200 (type pin_wire))
+      (clearance 127 (type via_via))
+      (clearance 127 (type pin_via))
+      (clearance 300 (type wire_area))
+    )
+  )
+  (placement
+    (component row
+      (place U1 4000 -1600 front 0)
+    )
+    (component one
+      (place U2 1000 -3000 front 0)
+      (place U3 5300 -400 front 0)
+    )
+  )
+  (library
+    (image row
+      (pin Rect[T]Pad_780.000000x220.000000_um 1 0 400)
+      (pin Rect[T]Pad_780.000000x220.000000_um 2 0 0)
+      (pin Rect[T]Pad_780.000000x220.000000_um 3 0 -400)
+    )
+    (image one
+      (pin Rect[T]Pad_780.000000x780.000000_um 1 0 0)
+    )
+    (padstack Rect[T]Pad_780.000000x220.000000_um
+      (shape (rect F.Cu -390 -110 390 110))
+      (attach off)
+    )
+    (padstack Rect[T]Pad_780.000000x780.000000_um
+      (shape (rect F.Cu -390 -390 390 390))
+      (attach off)
+    )
+    (padstack "Via[0-1]_700:350_um"
+      (shape (circle F.Cu 700))
+      (shape (circle B.Cu 700))
+      (attach off)
+    )
+  )
+  (network
+    (net A
+      (pins U1-1 U3-1)
+    )
+    (net N
+      (pins U1-2 U2-1)
+    )
+    (net B
+      (pins U1-3)
+    )
+    (class Power A B N
+      (circuit
+        (use_via "Via[0-1]_700:350_um")
+      )
+      (rule
+        (width 400)
+        (clearance 150)
+        (clearance 127 (type wire_wire))
+        (clearance 127 (type smd_wire))
+        (clearance 200 (type pin_wire))
+        (clearance 127 (type via_via))
+        (clearance 127 (type pin_via))
+        (clearance 300 (type wire_area))
+      )
+    )
+  )
+  (wiring
+  )
+)

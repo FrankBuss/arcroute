@@ -1,0 +1,13 @@
+# build output
+/target/
+
+# outputs of local route and check runs (testdata/ holds the inputs)
+/*.log
+/*.err
+/*.ses
+/*.svg
+/*.dsn
+perf.data*
+
+CLAUDE.md
+
