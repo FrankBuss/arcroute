@@ -8,6 +8,7 @@ use crate::tri::{obstacle_index, ObsBox};
 use rstar::RTree;
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub struct Sites {
     pub pts: Vec<V>,
     /// how many SMD pads have their escape ray passing close to the site (a via there blocks them)

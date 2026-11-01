@@ -222,6 +222,12 @@ impl Board {
         Some(self.clearance(Some(net), Obj::Wire, self.obstacles[oi].net, self.obstacle_obj(oi)) + half + MARGIN)
     }
 
+    /// Centre distance a wire keeps from an obstacle it is not connected to, of its own net too
+    /// (a pad of its net it does not end at).
+    pub fn wire_apart_margin(&self, net: usize, half: f64, oi: usize) -> f64 {
+        self.clearance(Some(net), Obj::Wire, self.obstacles[oi].net, self.obstacle_obj(oi)) + half + MARGIN
+    }
+
     /// Centre distance a wire keeps from a via of another net (None for its own net).
     pub fn wire_via_margin(&self, net: usize, half: f64, via_net: Option<usize>, radius: f64) -> Option<f64> {
         (via_net != Some(net)).then(|| self.clearance(Some(net), Obj::Wire, via_net, Obj::Via) + radius + half + MARGIN)

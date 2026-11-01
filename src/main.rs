@@ -1,5 +1,6 @@
 mod band;
 mod board;
+mod cache;
 mod dsn;
 mod embed;
 mod geom;
@@ -65,6 +66,9 @@ enum Cmd {
         /// write the result as a Specctra session file
         #[arg(long, short = 'o')]
         out: Option<PathBuf>,
+        /// seconds for the improvement passes after routing (fewer vias, shorter wires; 0 = none)
+        #[arg(long, default_value_t = 120.0)]
+        improve: f64,
         /// spreading: extra spacing between wires, where there is room, of up to this many
         /// trace widths (0 = none)
         #[arg(long, default_value_t = 2.0)]
@@ -84,13 +88,12 @@ enum Cmd {
         /// seed of the negotiation's random order and rip-up factors
         #[arg(long, default_value_t = route::RouteParams::default().seed)]
         seed: u64,
-        #[arg(long, short = 'v')]
-        verbose: bool,
     },
 }
 
-/// Negotiation passes of the routing.
-const MAX_PASSES: usize = 40;
+/// Negotiation passes of the routing at most (the time budget usually ends it first: late
+/// passes are short and still make progress).
+const MAX_PASSES: usize = 200;
 
 fn load(path: &Path) -> Result<(dsn::Dsn, board::Board)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -119,13 +122,10 @@ fn nets(b: &board::Board, only: Option<&str>) -> Vec<usize> {
 
 /// The embedding of the sketch and the wires that are bad in it: not laid (the corridor too
 /// narrow) or in violation of a rule, each with where.
-fn embed_checked(b: &board::Board, r: &route::Router, extra: &band::Spread) -> (embed::Embedding, Vec<(usize, geom::V)>) {
-    let emb = band::embed(b, &r.tris, &r.sketch, &r.sites.pts, extra, None);
+fn embed_checked(b: &board::Board, r: &route::Router, extra: &band::Spread, apart: &Wires) -> (embed::Embedding, Vec<(usize, geom::V)>) {
+    let emb = band::embed(b, &r.tris, &r.sketch, &r.sites.pts, extra, apart, None);
     let mut bad = emb.failed.clone();
     for v in embed::verify(b, &emb) {
-        if r.params.verbose {
-            println!("    {} @ ({:.3},{:.3})", v.what, v.at.x, -v.at.y);
-        }
         bad.extend(v.wires.iter().map(|&w| (w, v.at)));
     }
     (emb, bad)
@@ -138,18 +138,19 @@ const LAY_PASSES: usize = 5;
 
 /// Embed the routed wires. No wire the band cannot lay (its corridor too narrow) or that
 /// violates a rule is output: such wires are routed again, with history where they failed,
-/// and after `LAY_ROUNDS` given up (their connections stay open).
+/// together with the connections still open, and after `LAY_ROUNDS` given up (their
+/// connections stay open).
 fn lay(b: &board::Board, r: &mut route::Router) -> embed::Embedding {
     for round in 0.. {
-        let (emb, bad) = embed_checked(b, r, &band::Spread::default());
-        if bad.is_empty() {
+        let (emb, bad) = embed_checked(b, r, &band::Spread::default(), &Wires::default());
+        if bad.is_empty() && (r.open_count() == 0 || round >= LAY_ROUNDS) {
             return emb;
         }
         let mut names: Vec<&str> = bad.iter().map(|f| b.nets[r.sketch.wires[f.0].net].name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         if round < LAY_ROUNDS {
-            println!("lay round {}: {} wires bad ({}), routing them again", round, bad.len(), names.join(", "));
+            println!("lay round {}: {} wires bad ({}), {} connections open, routing them again", round, bad.len(), names.join(", "), r.open_count());
             r.reroute(&bad, LAY_PASSES);
         } else {
             println!("lay round {}: giving up the wires of {}", round, names.join(", "));
@@ -172,7 +173,7 @@ fn relax(b: &board::Board, r: &mut route::Router, mut emb: embed::Embedding) -> 
         if moved.is_empty() {
             break;
         }
-        let (next, bad) = embed_checked(b, r, &band::Spread::default());
+        let (next, bad) = embed_checked(b, r, &band::Spread::default(), &Wires::default());
         if !bad.is_empty() {
             for &(site, from) in &moved {
                 r.move_node(site, from);
@@ -191,10 +192,10 @@ const SPREAD_ROUNDS: usize = 6;
 
 /// The last step: spread the wires apart where there is room (up to `spread` trace widths),
 /// and take it back along every wire it makes bad, until it makes none.
-fn spread(b: &board::Board, r: &route::Router, emb: embed::Embedding, spread: f64) -> embed::Embedding {
+fn spread(b: &board::Board, r: &route::Router, emb: embed::Embedding, spread: f64, apart: &Wires) -> embed::Embedding {
     let mut extra = band::spreading(b, &r.tris, &r.sketch, spread);
     for round in 0..SPREAD_ROUNDS {
-        let (spread_emb, bad) = embed_checked(b, r, &extra);
+        let (spread_emb, bad) = embed_checked(b, r, &extra, apart);
         println!("spread round {}: {} wires bad{}", round, bad.len(), if bad.is_empty() { ", kept" } else { "" });
         if bad.is_empty() {
             return spread_emb;
@@ -205,24 +206,45 @@ fn spread(b: &board::Board, r: &route::Router, emb: embed::Embedding, spread: f6
     emb
 }
 
-/// What the negotiation left: wires, vias, branch nodes, failures, the most ripped
-/// connections, and any inconsistency of the sketch.
+/// A set of wires.
+type Wires = rustc_hash::FxHashSet<usize>;
+
+/// Rounds of taking the straight exits back.
+const STRAIGHT_ROUNDS: usize = 6;
+
+/// Wires leave their pads straight: they keep apart from the pads of their net they do not
+/// end at as from other copper, so they come out between their neighbours (as between pads of
+/// other nets) instead of fanning together. Laid with all wires so; a wire that is then not
+/// laid or in violation takes it back, until none is. Returns the embedding and the wires that
+/// keep apart.
+fn straighten(b: &board::Board, r: &route::Router, emb: embed::Embedding) -> (embed::Embedding, Wires) {
+    let mut apart: Wires = r.sketch.wires.iter().enumerate().filter(|(_, w)| w.alive).map(|(wi, _)| wi).collect();
+    for round in 0..STRAIGHT_ROUNDS {
+        let (next, bad) = embed_checked(b, r, &band::Spread::default(), &apart);
+        println!("straight round {}: {} wires bad{}", round, bad.len(), if bad.is_empty() { ", kept" } else { "" });
+        if bad.is_empty() {
+            return (next, apart);
+        }
+        for (w, _) in bad {
+            apart.remove(&w);
+        }
+    }
+    (emb, Wires::default())
+}
+
+/// What the negotiation left: wires, vias, branch nodes, failures, and any inconsistency of
+/// the sketch.
 fn report(b: &board::Board, r: &route::Router, failed: usize, took: std::time::Duration) {
     let alive = || r.sketch.wires.iter().filter(|w| w.alive);
     let vias: usize = alive().map(|w| w.steps.iter().filter(|s| matches!(s, sketch::Step::Via { .. })).count()).sum();
     let nodes = r.sketch.site_node.iter().filter(|n| n.is_some()).count();
-    let (over_n, over_mm) = r.overflow_report();
     for (tl, t) in r.tris.iter().enumerate() {
         let (crossing, loose) = r.sketch.defects(t, tl);
         if crossing + loose > 0 {
             println!("sketch defects on {}: {} crossing chords, {} steps without a common triangle", b.layers[t.layer].name, crossing, loose);
         }
     }
-    println!("routed {} wires, {} vias, {} branch nodes, {} failed connections, {} rip-ups, {} edges over capacity ({:.2} mm) in {:?}", alive().count(), vias, nodes, failed, r.rip_count, over_n, over_mm, took);
-    let mut ripped: Vec<&route::Conn> = r.conns.iter().filter(|c| c.rips > 0).collect();
-    ripped.sort_by_key(|c| std::cmp::Reverse(c.rips));
-    let top: Vec<String> = ripped.iter().take(12).map(|c| format!("{} {}x", b.nets[c.net].name, c.rips)).collect();
-    println!("most ripped: {}", top.join(", "));
+    println!("routed {} wires, {} vias, {} branch nodes, {} failed connections, {} rip-ups in {:?}", alive().count(), vias, nodes, failed, r.rip_count, took);
     for l in &r.log {
         println!("  {}", l);
     }
@@ -269,7 +291,7 @@ fn main() -> Result<()> {
             }
             write(&out, s.finish())
         }
-        Cmd::Route { dsn, svg: svg_out, pitch, only, via_cost, out, spread: widths, max_passes, time_budget, ripup_cost, history_cost, seed, verbose } => {
+        Cmd::Route { dsn, svg: svg_out, pitch, only, via_cost, out, spread: widths, max_passes, time_budget, ripup_cost, history_cost, seed, improve } => {
             let (d, b) = load(&dsn)?;
             let t0 = Instant::now();
             let (sites, tris) = setup(&b, pitch)?;
@@ -278,7 +300,7 @@ fn main() -> Result<()> {
                 println!("layer {}: {}", b.layers[t.layer].name, t.stats());
             }
             println!("setup {:?}", t0.elapsed());
-            let params = route::RouteParams { via_cost, ripup_cost, history_cost, seed, time_budget, verbose, ..Default::default() };
+            let params = route::RouteParams { via_cost, ripup_cost, history_cost, seed, time_budget, ..Default::default() };
             let mut r = route::Router::new(&b, tris, sites, params);
             r.build_connections(&nets(&b, only.as_deref()));
             r.sort_connections();
@@ -287,12 +309,20 @@ fn main() -> Result<()> {
             let failed = r.negotiate(max_passes);
             report(&b, &r, failed, t1.elapsed());
             let t2 = Instant::now();
-            let emb = lay(&b, &mut r);
+            let mut emb = lay(&b, &mut r);
+            if improve > 0.0 {
+                let t = Instant::now();
+                let kept = r.improve(improve);
+                println!("improved {} connections in {:?}", kept, t.elapsed());
+                emb = lay(&b, &mut r);
+            }
             let mut emb = relax(&b, &mut r, emb);
-            println!("embedded in {:?}: {} open connections", t2.elapsed(), r.open_count());
+            println!("embedded in {:?}: {} open connections, {} unconnected in the copper", t2.elapsed(), r.open_count(), embed::unconnected(&b, &emb));
+            let (straight, apart) = straighten(&b, &r, emb);
+            emb = straight;
             if widths > 0.0 {
                 let t3 = Instant::now();
-                emb = spread(&b, &r, emb, widths);
+                emb = spread(&b, &r, emb, widths, &apart);
                 println!("spread in {:?}", t3.elapsed());
             }
             if let Some(out) = &out {
@@ -324,6 +354,8 @@ mod regression {
         r.build_connections(&nets(&b, None));
         r.sort_connections();
         r.negotiate(MAX_PASSES);
+        lay(&b, &mut r);
+        r.improve(60.0);
         let emb = lay(&b, &mut r);
         let emb = relax(&b, &mut r, emb);
         let open = r.open_count();
@@ -336,7 +368,7 @@ mod regression {
     #[test]
     fn straight_escape() {
         let (b, open, emb) = route("testdata/escape.dsn");
-        assert_eq!(open, 0);
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
         let pad = b.pads.iter().find(|p| p.reference == "U1" && p.pin == "2").unwrap();
         let pts = &emb.wires.iter().find(|w| b.nets[w.net].name == "N").unwrap().pieces[0].pts;
         // the piece runs from either end: take the one at the pad
@@ -349,15 +381,46 @@ mod regression {
     /// never at a pad (two wires leaving a pad side by side are a violation).
     #[test]
     fn tree() {
-        let (_, open, _) = route("testdata/tree.dsn");
-        assert_eq!(open, 0);
+        let (b, open, emb) = route("testdata/tree.dsn");
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
+    }
+
+    /// Eight nets between two rows of fine pitch pads in reversed order: the last ones need
+    /// vias, and a via placed on an almost empty layer (whose triangles are fans from the
+    /// outline) must be reachable across the edges at it.
+    #[test]
+    fn reversed_bus() {
+        let (b, open, emb) = route("testdata/bus.dsn");
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
+    }
+
+    /// Four adjacent fine-pitch SMD pads of a plane net (0.5 mm, as U6) share one via (the
+    /// improvement pass joins the fanouts; the wires leave their pads straight at the end).
+    #[test]
+    fn adjacent_fanout() {
+        let (b, open, emb) = route("testdata/adjacent.dsn");
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
+        let g = b.nets.iter().position(|n| n.name == "G").unwrap();
+        let vias: std::collections::HashSet<(i64, i64)> = emb.wires.iter().filter(|w| w.net == g).flat_map(|w| w.vias.iter().map(|v| ((v.at.x * 1e4).round() as i64, (v.at.y * 1e4).round() as i64))).collect();
+        assert_eq!(vias.len(), 1);
+    }
+
+    /// Two caps side by side: their plane fanouts share one via (the improvement pass joins
+    /// them where the wires stay apart), not a via each.
+    #[test]
+    fn shared_fanout_via() {
+        let (b, open, emb) = route("testdata/caps.dsn");
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
+        let g = b.nets.iter().position(|n| n.name == "G").unwrap();
+        let vias: std::collections::HashSet<(i64, i64)> = emb.wires.iter().filter(|w| w.net == g).flat_map(|w| w.vias.iter().map(|v| ((v.at.x * 1e4).round() as i64, (v.at.y * 1e4).round() as i64))).collect();
+        assert_eq!(vias.len(), 1);
     }
 
     /// SMD pads of a plane net between signal pads fan out to their plane with vias.
     #[test]
     fn fanout() {
-        let (_, open, emb) = route("testdata/fanout.dsn");
-        assert_eq!(open, 0);
+        let (b, open, emb) = route("testdata/fanout.dsn");
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
         assert_eq!(emb.wires.iter().map(|w| w.vias.len()).sum::<usize>(), 3);
     }
 }

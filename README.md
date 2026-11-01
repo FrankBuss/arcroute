@@ -5,7 +5,7 @@ triangulation of the board (a rubber-band sketch), not on a grid, and only then 
 positions, with arcs at the bends. Input is a Specctra DSN file, output a Specctra session (SES).
 
 Status: work in progress, started 2026-10-31. On the picocart test board (370 connections) it
-routes all but 15 connections in about 9.5 minutes; KiCad's DRC finds no violation in the result.
+routes completely in about 5 minutes; KiCad's DRC finds no violation and nothing unconnected.
 
 ```
 cargo build --release
@@ -15,13 +15,11 @@ target/release/arcroute tri    board.dsn out.svg --layer F.Cu   # the triangulat
 target/release/arcroute route  board.dsn -o out.ses -s out.svg   # route
 ```
 
-Useful options of `route`: `--spread N` (extra spacing of up to N trace widths where there is
+Useful options of `route`: `--improve SECONDS` (improvement passes after routing, default 120;
+0 = none), `--spread N` (extra spacing of up to N trace widths where there is
 room, default 2; 0 = none), `--via-cost` (mm of trace a via is worth), `--time-budget` and
 `--max-passes` (of the negotiation), `--ripup-cost`, `--history-cost`, `--seed`, `--pitch` (via
-lattice), `--only TEXT` (route only nets whose name contains TEXT), `-v` (every negotiation pass's
-conflicts, the overfull edges and the violations found while laying). Environment:
-`ARCROUTE_DEBUG_NET=a,b` dumps the embedding of the named nets (every piece's portals and bends),
-`ARCROUTE_CHECK=1` stops at the first edit that leaves the sketch inconsistent.
+lattice), `--only TEXT` (route only nets whose name contains TEXT).
 
 ## Design rules
 
@@ -111,14 +109,23 @@ rounding. The verification checks the result against the rules without that marg
    stays open). Then every branch node moves towards the Steiner point of its wires (the Fermat
    point of where they leave it, as far as the triangles around it allow), kept while the
    result stays clean (`main.rs::relax`).
-11. **Spreading** (`band/spread.rs`, `main.rs::spread`), the last step: the wires keep extra
+11. **Improvement passes** (`route/improve.rs`): on the routed, laid board every connection in
+   turn is ripped and routed again with the others fixed (plane fanouts may now share a via);
+   the result is kept where the board's cost (wire length plus a via cost per via) goes down
+   and the board stays clean around it; else the board is put back as it was. Then the board
+   is laid again.
+12. **Straight exits** (`main.rs::straighten`): wires keep apart from the pads of their net they
+   do not end at as from other copper, so they leave their pads straight between their
+   neighbours instead of fanning together; a wire that is then not laid or in violation takes
+   it back.
+13. **Spreading** (`band/spread.rs`, `main.rs::spread`), the last step: the wires keep extra
    distance from other copper and from one another where there is room. Every edge with wires
    shares half its room out over its gaps, at most `--spread` times its widest wire; each piece
    of copper (an obstacle, a via, an outline vertex) takes the least share of its edges, as a band
    passes it at one distance all along; necked crossings get none. The embedding is redone with
    these extras; every wire that is then not laid or in violation takes the extra back from all
    the copper along it, and the embedding is redone, until no wire is.
-12. **SES** (`ses.rs`): wires as paths and arcs (qarc, at most a quarter circle each) per layer,
+14. **SES** (`ses.rs`): wires as paths and arcs (qarc, at most a quarter circle each) per layer,
    and vias; a run within 2 um of straight (the rounding margin) is written straight, an arc too.
 
 ## Sources

@@ -21,9 +21,10 @@ fn u(x: f64) -> i64 {
     (x * UPM).round() as i64
 }
 
-/// How far the written copper may lie from the embedded one: the margin every distance the
-/// router keeps has on top of the clearance.
-const TOL: f64 = crate::board::MARGIN;
+/// How far the written copper may lie from the embedded one: half the margin every distance
+/// the router keeps has on top of the clearance (the other half is for the rounding of the
+/// written coordinates and of the reader).
+const TOL: f64 = crate::board::MARGIN / 2.0;
 
 /// Drop the points of a polyline that lie within `tol` of the line through their
 /// neighbours (Douglas-Peucker), so that KiCad does not get runs of near-collinear

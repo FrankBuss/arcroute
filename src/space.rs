@@ -20,8 +20,8 @@ use crate::tri::{covering, LayerTri};
 use rstar::primitives::GeomWithData;
 use rstar::{RTree, AABB};
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
-use std::rc::Rc;
+use crate::cache::Cache;
+use std::sync::Arc;
 
 /// Points with an index, for the spatial lookups of copper vertices and via sites.
 pub type PointTree = RTree<GeomWithData<[f64; 2], usize>>;
@@ -69,6 +69,7 @@ pub struct WireKind {
 /// (layer, edge, net, half width, nesting depth)
 type AroundKey = (usize, usize, usize, u64, usize);
 
+#[derive(Clone)]
 pub struct Space {
     /// per layer: the samples of the obstacles and the outline
     samples: Vec<PointTree>,
@@ -79,9 +80,9 @@ pub struct Space {
     reach: f64,
     nest: f64,
     /// distances between lumps of copper, filled on demand
-    gaps: RefCell<FxHashMap<(Lump, Lump), f64>>,
+    gaps: Cache<FxHashMap<(Lump, Lump), f64>>,
     /// the surround of every edge for a wire and nesting depth, filled on demand
-    around: RefCell<FxHashMap<AroundKey, Rc<Surround>>>,
+    around: Cache<FxHashMap<AroundKey, Arc<Surround>>>,
 }
 
 impl Space {
@@ -94,14 +95,14 @@ impl Space {
             hulls: b.obstacles.iter().map(|o| o.poly.convex_hull()).collect(),
             reach,
             nest,
-            gaps: RefCell::new(FxHashMap::default()),
-            around: RefCell::new(FxHashMap::default()),
+            gaps: Cache::new(FxHashMap::default()),
+            around: Cache::new(FxHashMap::default()),
         }
     }
 
     /// Forget what was worked out for the given edges of a layer (a vertex of them moved).
     pub fn forget(&self, layer: usize, edges: &[usize]) {
-        self.around.borrow_mut().retain(|k, _| k.0 != layer || !edges.contains(&k.1));
+        self.around.lock().retain(|k, _| k.0 != layer || !edges.contains(&k.1));
     }
 
     /// The samples of the obstacles and the outline of a layer within a box.
@@ -126,8 +127,8 @@ impl Space {
         };
         match (x, y) {
             (Lump::Point(u), Lump::Point(w)) => t.verts[u].p.dist(t.verts[w].p),
-            (Lump::Obstacle(o), Lump::Point(w)) | (Lump::Point(w), Lump::Obstacle(o)) => *self.gaps.borrow_mut().entry((x.min(y), x.max(y))).or_insert_with(|| self.hulls[o].dist(t.verts[w].p)),
-            (Lump::Obstacle(o1), Lump::Obstacle(o2)) => *self.gaps.borrow_mut().entry((x.min(y), x.max(y))).or_insert_with(|| hull_gap(o1, o2)),
+            (Lump::Obstacle(o), Lump::Point(w)) | (Lump::Point(w), Lump::Obstacle(o)) => *self.gaps.lock().entry((x.min(y), x.max(y))).or_insert_with(|| self.hulls[o].dist(t.verts[w].p)),
+            (Lump::Obstacle(o1), Lump::Obstacle(o2)) => *self.gaps.lock().entry((x.min(y), x.max(y))).or_insert_with(|| hull_gap(o1, o2)),
         }
     }
 
@@ -146,13 +147,13 @@ impl Space {
     }
 
     /// The fixed copper near an edge for a wire, within the reach of `depth` nested wires.
-    pub fn surround(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, wire: WireKind, depth: usize) -> Rc<Surround> {
+    pub fn surround(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, wire: WireKind, depth: usize) -> Arc<Surround> {
         let key = (layer, edge, wire.net, wire.half.to_bits(), depth);
-        if let Some(s) = self.around.borrow().get(&key) {
+        if let Some(s) = self.around.lock().get(&key) {
             return s.clone();
         }
-        let s = Rc::new(self.build(b, t, layer, edge, wire, self.reach(depth)));
-        self.around.borrow_mut().insert(key, s.clone());
+        let s = Arc::new(self.build(b, t, layer, edge, wire, self.reach(depth)));
+        self.around.lock().insert(key, s.clone());
         s
     }
 

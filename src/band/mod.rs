@@ -10,12 +10,13 @@
 //! spline). It depends only on its own corridor and on the nesting, which the sketch gives,
 //! so every wire is computed once, independently.
 
-use crate::board::{Board, Pad};
+use crate::board::{Board, ObstacleKind, Pad};
 use crate::embed::{ArcRun, Embedding, Piece, ViaOut, WireGeom};
 use crate::geom::{orient, point_seg_dist, V};
 use crate::sketch::{Sketch, Step};
 use crate::space::Lump;
 use crate::tri::LayerTri;
+use rayon::prelude::*;
 use rstar::primitives::GeomWithData;
 use rstar::{RTree, AABB};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -67,10 +68,13 @@ struct Necking<'n> {
     /// per piece: its width and the narrow pads at its ends
     pieces: Vec<(f64, Vec<&'n Pad>)>,
     slack: f64,
+    /// per piece, if its wire keeps apart from the pads of its net it does not end at: those
+    /// it ends at
+    apart: Vec<Option<Vec<usize>>>,
 }
 
 impl<'n> Necking<'n> {
-    fn new(b: &'n Board, sk: &Sketch, pieces: &[PieceInfo]) -> Necking<'n> {
+    fn new(b: &'n Board, sk: &Sketch, pieces: &[PieceInfo], apart: &FxHashSet<usize>) -> Necking<'n> {
         let m = b.rules.max_clearance() + b.widest_half() + crate::board::MARGIN;
         Necking {
             pieces: pieces
@@ -81,6 +85,12 @@ impl<'n> Necking<'n> {
                 })
                 .collect(),
             slack: (sk.via_radius + m).max(crate::tri::covering(m)),
+            apart: pieces
+                .iter()
+                .map(|pc| {
+                    apart.contains(&pc.wire).then(|| sk.wires[pc.wire].steps.iter().filter_map(|st| if let Step::PadStart(p) | Step::PadEnd(p) = *st { Some(p) } else { None }).collect())
+                })
+                .collect(),
         }
     }
 
@@ -93,7 +103,13 @@ impl<'n> Necking<'n> {
     /// The half width piece `pi` passes vertex v at, and the distance it keeps from it.
     fn at_vertex(&self, b: &Board, sk: &Sketch, t: &LayerTri, net: usize, pi: usize, v: usize) -> (f64, f64) {
         let (w, pads) = &self.pieces[pi];
-        let margin = |h: f64| sk.vertex_margin(b, t, v, net, h, &Default::default());
+        // a pad of the wire's net it does not end at is kept apart from like other copper (if
+        // the wire keeps apart)
+        let other_pad = t.verts[v].owner.filter(|&oi| matches!(b.obstacles[oi].kind, ObstacleKind::Pad(p) if self.apart[pi].as_ref().is_some_and(|ends| !ends.contains(&p))));
+        let margin = |h: f64| match other_pad {
+            Some(oi) => crate::tri::covering(b.wire_apart_margin(net, h, oi)),
+            None => sk.vertex_margin(b, t, v, net, h, &Default::default()),
+        };
         let mut best = (w / 2.0, margin(w / 2.0));
         for pd in pads {
             let (h, r) = (pd.neck / 2.0, margin(pd.neck / 2.0));
@@ -106,9 +122,23 @@ impl<'n> Necking<'n> {
 }
 
 /// Embed the wires of the sketch (`only` these, if given), spread apart by `extra` (empty: at
-/// their least distances).
-pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &Spread, only: Option<&FxHashSet<usize>>) -> Embedding {
+/// their least distances); the wires in `apart` keep apart from the pads of their net they do
+/// not end at, as from other copper (so they leave their pads straight between them).
+pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &Spread, apart: &FxHashSet<usize>, only: Option<&FxHashSet<usize>>) -> Embedding {
     let wanted = |wi: usize| only.is_none_or(|o| o.contains(&wi));
+    // the wires whose crossings the wanted ones nest with: those on the edges they cross (how
+    // far a crossing keeps from a vertex depends only on the wires inside it on its edge)
+    let involved: Option<FxHashSet<usize>> = only.map(|o| {
+        let mut set = o.clone();
+        for &wi in o {
+            for st in &sk.wires[wi].steps {
+                if let Step::Cross { layer, edge } = *st {
+                    set.extend(sk.edges[layer][edge].crossings.iter().map(|c| c.wire));
+                }
+            }
+        }
+        set
+    });
     // pieces and crossings
     let mut pieces: Vec<PieceInfo> = Vec::new();
     let mut crossings: Vec<CrossInfo> = Vec::new();
@@ -116,7 +146,7 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
     let mut cross_at: FxHashMap<(usize, usize, usize), usize> = FxHashMap::default();
     let mut vias: Vec<Vec<ViaOut>> = vec![Vec::new(); sk.wires.len()];
     for (wi, w) in sk.wires.iter().enumerate() {
-        if !w.alive {
+        if !w.alive || involved.as_ref().is_some_and(|set| !set.contains(&wi)) {
             continue;
         }
         let mut cur: Option<PieceInfo> = None;
@@ -165,18 +195,12 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
     // the sides of every crossing, from the triangle the wire comes from
     for pc in &pieces {
         let t = &tris[pc.layer];
-        for (i, &ci) in pc.crossings.iter().enumerate() {
-            let e = &t.edges[crossings[ci].edge];
-            let faces = e.faces.into_iter().flatten();
-            let before = if i > 0 {
-                let prev = &t.edges[crossings[pc.crossings[i - 1]].edge];
-                faces.clone().find(|f| prev.faces.contains(&Some(*f)))
-            } else {
-                match pc.start_vertex {
-                    Some(v) => faces.clone().find(|&f| t.tris[f].verts.contains(&v)),
-                    None => faces.clone().find(|&f| !t.is_free(f)),
-                }
-            };
+        for &ci in &pc.crossings {
+            let c = &crossings[ci];
+            let e = &t.edges[c.edge];
+            // the triangle the wire comes from (the sketch's; from a pad: the pad's)
+            let step = sk.edges[c.layer][c.edge].crossings[c.idx].step;
+            let before = sk.between(t, c.layer, c.wire, step - 1).or_else(|| e.faces.into_iter().flatten().find(|&f| !t.is_free(f)));
             let third = before.and_then(|f| t.tris[f].verts.into_iter().find(|&x| x != e.a && x != e.b));
             let came_from_left = third.is_some_and(|c| orient(t.verts[e.a].p, t.verts[e.b].p, t.verts[c].p) > 0.0);
             let (l, r) = if came_from_left { (e.b, e.a) } else { (e.a, e.b) };
@@ -185,7 +209,7 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
         }
     }
     // the distance every crossing keeps from the vertices at its edge's ends
-    let necking = Necking::new(b, sk, &pieces);
+    let necking = Necking::new(b, sk, &pieces, apart);
     let mut rho: Vec<[Option<f64>; 2]> = vec![[None, None]; crossings.len()];
     for ci in (0..crossings.len()).filter(|&ci| wanted(crossings[ci].wire)) {
         for side in 0..2 {
@@ -195,30 +219,23 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
     // the paths: every piece on its own first, then, round by round, a piece too close to a
     // wire of another net again with that wire's centre line beside it as copper (the inner
     // one stays, the outer one goes round it), until none is
-    let debug: Vec<String> = std::env::var("ARCROUTE_DEBUG_NET").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
     let solve = |pi: usize, wires: &[(V, f64)], prev: &[Prim]| {
         let pc = &pieces[pi];
         let net = sk.wires[pc.wire].net;
         let half = sk.wires[pc.wire].width / 2.0;
         let ctx = Ctx { b, sk, net, half, piece: pi, necking: &necking, t: &tris[pc.layer], layer: pc.layer, crossings: &crossings, rho: &rho };
-        let (prims, p, disks, sides) = solve_piece(&ctx, &pc.crossings, (pc.start, pc.start_vertex), (pc.end, pc.end_vertex), wires, prev);
-        if debug.iter().any(|n| b.nets[net].name.contains(n.as_str())) {
-            let show = |d: &Disk| format!("{}({:.3},{:.3}) r{:.3}", if d.side == Side::Left { "L" } else { "R" }, d.c.x, -d.c.y, d.r);
-            eprintln!("piece of {} (wire {}) layer {}: bends {}", b.nets[net].name, pc.wire, pc.layer, disks.iter().map(show).collect::<Vec<_>>().join(" -> "));
-            for (k, [(_, l), (_, r)]) in sides.iter().enumerate() {
-                eprintln!("    portal {}: {} | {}", k + 1, show(l), show(r));
-            }
-        }
+        let (prims, p) = solve_piece(&ctx, &pc.crossings, (pc.start, pc.start_vertex), (pc.end, pc.end_vertex), wires, prev);
         (prims, p.first().copied())
     };
-    let mut geo: Vec<Vec<Prim>> = Vec::with_capacity(pieces.len());
-    let mut pinch: Vec<Option<V>> = Vec::with_capacity(pieces.len());
-    for (pi, pc) in pieces.iter().enumerate() {
-        let (prims, p) = if wanted(pc.wire) { solve(pi, &[], &[]) } else { (Vec::new(), None) };
-        geo.push(prims);
-        pinch.push(p);
-    }
+    // (every piece on its own, from data no piece changes: in parallel)
+    let (mut geo, mut pinch): (Vec<Vec<Prim>>, Vec<Option<V>>) = pieces.par_iter().enumerate().map(|(pi, pc)| if wanted(pc.wire) { solve(pi, &[], &[]) } else { (Vec::new(), None) }).unzip();
+    // the copper every piece is laid beside: the centre lines of the pieces it came too close
+    // to, where they were in every round (the places a neighbour was in stay: a piece keeps off
+    // all of them, so that two pieces do not swap places round after round), one point per
+    // cell half the point spacing wide
     let mut beside: Vec<Vec<(V, f64)>> = vec![Vec::new(); pieces.len()];
+    let mut taken: FxHashSet<(usize, i64, i64)> = FxHashSet::default();
+    let cell = |pi: usize, q: V| (pi, (q.x / (NEIGHBOUR_STEP / 2.0)).floor() as i64, (q.y / (NEIGHBOUR_STEP / 2.0)).floor() as i64);
     let half_of = |pi: usize, p: V| necking.half_at(pi, p);
     for round in 0..NEIGHBOUR_ROUNDS {
         let found = too_close(b, sk, &pieces, &geo, &half_of);
@@ -233,17 +250,23 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
             if redo.contains(&o) {
                 continue;
             }
-            let need = |q: V| b.wire_spacing(sk.wires[pieces[m].wire].net, half_of(m, at), sk.wires[pieces[o].wire].net, half_of(o, q));
             for q in centre_points(&geo[o], at, NEIGHBOUR_REACH) {
-                if !beside[m].iter().any(|x| x.0.dist(q) < NEIGHBOUR_STEP / 2.0) {
-                    beside[m].push((q, need(q)));
+                if taken.insert(cell(m, q)) {
+                    beside[m].push((q, b.wire_spacing(sk.wires[pieces[m].wire].net, half_of(m, at), sk.wires[pieces[o].wire].net, half_of(o, q))));
                 }
             }
             redo.insert(m);
         }
-        // a piece laid beside its neighbours replaces the one before only where it fits
-        for pi in redo {
-            let (prims, p) = solve(pi, &beside[pi], &geo[pi]);
+        // a piece laid beside its neighbours replaces the one before only where it fits (all of
+        // a round from the geometry before it: in parallel)
+        let redone: Vec<(usize, Vec<Prim>, Option<V>)> = redo
+            .into_par_iter()
+            .map(|pi| {
+                let (prims, p) = solve(pi, &beside[pi], &geo[pi]);
+                (pi, prims, p)
+            })
+            .collect();
+        for (pi, prims, p) in redone {
             if p.is_none() || pinch[pi].is_some() {
                 geo[pi] = prims;
                 pinch[pi] = p;
@@ -321,9 +344,9 @@ type Portal = [(usize, Disk); 2];
 /// path bends around, on which side. Then the exact path: tangents between the bends' disks
 /// and arcs around them. A bend it turns the wrong way at is dropped, and copper it comes too
 /// close to (a vertex of a portal, or copper reaching in across a wall of the corridor)
-/// becomes a bend, until there is neither. Returns the path, where its tangents were pinched,
-/// and (for debugging) its bends and portals.
-fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Option<usize>), wires: &[(V, f64)], prev: &[Prim]) -> (Vec<Prim>, Vec<V>, Vec<Disk>, Vec<Portal>) {
+/// becomes a bend, until there is neither. Returns the path and where its tangents were
+/// pinched.
+fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Option<usize>), wires: &[(V, f64)], prev: &[Prim]) -> (Vec<Prim>, Vec<V>) {
     let t = ctx.t;
     // the two sides of every portal: (vertex, disk)
     let sides: Vec<Portal> = real
@@ -409,8 +432,8 @@ fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Op
             pokers.push((pos, usize::MAX - 1 - k, Disk { c, r, side: if left { Side::Left } else { Side::Right } }));
         }
     }
-    let (disks, prims, pinched) = band_path(start.0, end.0, &sides, &pokers);
-    (prims, pinched, disks, sides)
+    let (_, prims, pinched) = band_path(start.0, end.0, &sides, &pokers);
+    (prims, pinched)
 }
 
 /// The distance crossing `ci` keeps from the vertex on its side `side` (0 left, 1 right): the

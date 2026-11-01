@@ -50,6 +50,7 @@ pub enum Block {
     Obstacle(usize),
 }
 
+#[derive(Clone)]
 pub struct LayerTri {
     pub layer: LayerId,
     pub verts: Vec<Vertex>,

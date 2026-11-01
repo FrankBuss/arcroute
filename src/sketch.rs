@@ -18,8 +18,8 @@ use crate::space::{point_tree, Lump, PointTree, Space, WireKind};
 use crate::tri::{covering, LayerTri};
 use rstar::AABB;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cell::RefCell;
-use std::rc::Rc;
+use crate::cache::Cache;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
@@ -128,12 +128,13 @@ pub const SITE_EDGE_GAP: f64 = 1e-4;
 
 /// Per layer, per triangle: its local structure with the versions of its edges it was built
 /// from.
-type LocalCache = Vec<Vec<Option<([u32; 3], Rc<Local>)>>>;
+type LocalCache = Vec<Vec<Option<([u32; 3], Arc<Local>)>>>;
 
 /// A passage crossing a new diagonal (a, b) of a retriangulated polygon: the offset of its end
 /// on the boundary arc from a to b, the offset of its other end, its wire, step key and width.
 type EdgePassage = (f64, f64, usize, usize, f64);
 
+#[derive(Clone)]
 pub struct Sketch {
     pub wires: Vec<Wire>,
     /// per layer, per edge
@@ -152,18 +153,21 @@ pub struct Sketch {
     /// per layer, per edge: bumped on every change of its crossings
     edge_version: Vec<Vec<u32>>,
     /// per layer, per triangle: the wires inside it, with the edge versions it was built from
-    cache: RefCell<LocalCache>,
+    cache: Cache<LocalCache>,
     /// edges made by edits of the triangulation since the last `take_touched`
     touched: Vec<(usize, usize)>,
     /// the fixed copper around the edges
     space: Space,
     /// every via site
     site_tree: PointTree,
-    /// rooms computed since the vias last changed: (layer, edge, gap, net, half) -> (edge
-    /// version, room)
-    rooms: RefCell<FxHashMap<RoomKey, (u32, f64)>>,
+    /// rooms computed: (layer, edge, gap, net, half) -> (edge version, the last change of a
+    /// site near the edge, room)
+    rooms: Cache<FxHashMap<RoomKey, (u32, u64, f64)>>,
+    /// per site: when its via or branch node last came, went or changed (a count of changes)
+    site_changed: Vec<u64>,
+    changes: u64,
     /// whether a wire passes an edge past the fixed copper alone: (layer, edge, net, half)
-    passes: RefCell<FxHashMap<(usize, usize, usize, u64), bool>>,
+    passes: Cache<FxHashMap<(usize, usize, usize, u64), bool>>,
 }
 
 type RoomKey = (usize, usize, usize, usize, u64);
@@ -180,12 +184,14 @@ impl Sketch {
             via_radius,
             site_vertex: vec![vec![usize::MAX; tris.len()]; n_sites],
             edge_version: tris.iter().map(|t| vec![0u32; t.edges.len()]).collect(),
-            cache: RefCell::new(tris.iter().map(|t| vec![None; t.tris.len()]).collect()),
+            cache: Cache::new(tris.iter().map(|t| vec![None; t.tris.len()]).collect()),
             touched: Vec::new(),
             space: Space::new(b, tris, via_radius),
             site_tree: point_tree(site_pts.iter().copied().zip(0..)),
-            rooms: RefCell::new(FxHashMap::default()),
-            passes: RefCell::new(FxHashMap::default()),
+            rooms: Cache::new(FxHashMap::default()),
+            site_changed: vec![0; site_pts.len()],
+            changes: 0,
+            passes: Cache::new(FxHashMap::default()),
         }
     }
 
@@ -208,7 +214,7 @@ impl Sketch {
         if net.is_none() {
             self.site_node[site] = None;
         }
-        self.rooms.get_mut().clear();
+        self.site_change(site);
     }
 
     /// The edges made by triangulation edits since the last call.
@@ -278,14 +284,30 @@ impl Sketch {
         }
         let key = ins.map_or((layer, edge, usize::MAX, usize::MAX, 0), |n| (layer, edge, n.gap, n.net, n.half.to_bits()));
         let version = self.edge_version[layer][edge];
-        if let Some(&(v, r)) = self.rooms.borrow().get(&key) {
-            if v == version {
+        // the room is as before while the edge's wires and the vias and branch nodes as far
+        // around it as `room_uncached` looks are
+        let depth = (self.edges[layer][edge].crossings.len() + usize::from(ins.is_some())).saturating_sub(1);
+        let changed = self.site_tree.locate_in_envelope(self.near_edge(t, edge, self.space.reach(depth))).map(|g| self.site_changed[g.data]).max().unwrap_or(0);
+        if let Some(&(v, c, r)) = self.rooms.lock().get(&key) {
+            if v == version && c == changed {
                 return r;
             }
         }
         let r = self.room_uncached(b, t, layer, edge, ins, assume);
-        self.rooms.borrow_mut().insert(key, (version, r));
+        self.rooms.lock().insert(key, (version, changed, r));
         r
+    }
+
+    /// The box around edge `edge` as far as `r`.
+    fn near_edge(&self, t: &LayerTri, edge: usize, r: f64) -> AABB<[f64; 2]> {
+        let (pa, pb) = (t.verts[t.edges[edge].a].p, t.verts[t.edges[edge].b].p);
+        AABB::from_corners([pa.x.min(pb.x) - r, pa.y.min(pb.y) - r], [pa.x.max(pb.x) + r, pa.y.max(pb.y) + r])
+    }
+
+    /// A site's via or branch node came, went or changed.
+    fn site_change(&mut self, site: usize) {
+        self.changes += 1;
+        self.site_changed[site] = self.changes;
     }
 
     fn room_uncached(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, ins: Option<&Insert>, assume: &Assume) -> f64 {
@@ -316,8 +338,7 @@ impl Sketch {
         let mut vias: Vec<usize> = Vec::new();
         if !assume.no_vias {
             let r = self.space.reach(depth);
-            let env = AABB::from_corners([pa.x.min(pb.x) - r, pa.y.min(pb.y) - r], [pa.x.max(pb.x) + r, pa.y.max(pb.y) + r]);
-            for g in self.site_tree.locate_in_envelope(env) {
+            for g in self.site_tree.locate_in_envelope(self.near_edge(t, edge, r)) {
                 let v = self.site_vertex[g.data][layer];
                 if v != usize::MAX && self.site_net[g.data].is_some() && !assume.freed.contains(&g.data) && point_seg_dist(t.verts[v].p, pa, pb) < r {
                     vias.push(v);
@@ -391,12 +412,12 @@ impl Sketch {
     /// Whether a wire of `net` fits through an edge at all, with every via and wire gone.
     pub fn passable(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, net: usize, half: f64) -> bool {
         let key = (layer, edge, net, half.to_bits());
-        if let Some(&p) = self.passes.borrow().get(&key) {
+        if let Some(&p) = self.passes.lock().get(&key) {
             return p;
         }
         let gone: Vec<usize> = self.edges[layer][edge].crossings.iter().map(|c| c.wire).collect();
         let p = self.room(b, t, layer, edge, Some(&Insert { gap: 0, net, half }), &Assume { gone: &gone, no_vias: true, ..Default::default() }) >= 0.0;
-        self.passes.borrow_mut().insert(key, p);
+        self.passes.lock().insert(key, p);
         p
     }
 
@@ -484,9 +505,29 @@ impl Sketch {
         };
         let (a, b) = (at(steps.get(i)?)?, at(steps.get(i + 1)?)?);
         let faces = |e: usize| t.edges[e].faces.into_iter().flatten().filter(|&f| t.tris[f].alive);
+        let ends = |e: usize| [t.edges[e].a, t.edges[e].b];
+        // the face of edge e the wire is in at its step j, on the other side of its crossing of e
+        let towards = |e: usize, j: usize| -> Option<usize> {
+            match *steps.get(j)? {
+                Step::Cross { layer: l, edge } if l == layer => faces(e).find(|&f| faces(edge).any(|g| g == f)),
+                Step::PadStart(_) | Step::PadEnd(_) => faces(e).find(|&f| !t.is_free(f)),
+                st => self.step_vertex(st, layer).filter(|u| !ends(e).contains(u)).and_then(|u| faces(e).find(|&f| t.tris[f].verts.contains(&u))),
+            }
+        };
+        // a crossing and a vertex: the face of the edge at the vertex; for an end of the edge
+        // (both faces have it) the face the wire is not in on the crossing's other side
+        let at_vertex = |e: usize, v: usize, other: usize| -> Option<usize> {
+            if ends(e).contains(&v) {
+                let near = towards(e, other)?;
+                faces(e).find(|&f| f != near)
+            } else {
+                faces(e).find(|&f| t.tris[f].verts.contains(&v))
+            }
+        };
         match (a, b) {
             ((Some(e1), _), (Some(e2), _)) => faces(e1).find(|&f| faces(e2).any(|g| g == f)),
-            ((Some(e), _), (_, Some(v))) | ((_, Some(v)), (Some(e), _)) => faces(e).find(|&f| t.tris[f].verts.contains(&v)),
+            ((Some(e), _), (_, Some(v))) => at_vertex(e, v, i.checked_sub(1)?),
+            ((_, Some(v)), (Some(e), _)) => at_vertex(e, v, i + 2),
             _ => None,
         }
     }
@@ -773,7 +814,7 @@ impl Sketch {
         let corners = t.tris[ti].verts;
         let qv = t.add_vertex(p, site);
         self.site_vertex[site][layer] = qv;
-        self.rooms.get_mut().clear();
+        self.site_change(site);
         let diagonals: Vec<(usize, usize)> = corners.iter().map(|&c| (qv, c)).collect();
         let tris: Vec<[usize; 3]> = (0..3).map(|j| [corners[j], corners[(j + 1) % 3], qv]).collect();
         let Some((new_tris, _)) = self.retriangulate(t, layer, &[ti], &diagonals, &tris, Some((qv, anchor)), site_pts) else {
@@ -827,6 +868,7 @@ impl Sketch {
     pub fn moved_site(&mut self, site: usize, from: V, to: V, layer: usize, edges: &[usize]) {
         self.site_tree.remove(&rstar::primitives::GeomWithData::new([from.x, from.y], site));
         self.site_tree.insert(rstar::primitives::GeomWithData::new([to.x, to.y], site));
+        // (rooms near where it was do not see it go: all are computed again)
         self.rooms.get_mut().clear();
         self.passes.get_mut().retain(|k, _| k.0 != layer || !edges.contains(&k.1));
         self.space.forget(layer, edges);
@@ -842,6 +884,7 @@ impl Sketch {
         self.site_node.push(None);
         self.site_wires.push(Vec::new());
         self.site_vertex.push(vec![usize::MAX; layers]);
+        self.site_changed.push(0);
         self.site_tree.insert(rstar::primitives::GeomWithData::new([p.x, p.y], site));
     }
 
@@ -887,22 +930,22 @@ impl Sketch {
         let Some((diagonals, tris)) = ear_clip(t, &ring) else { return false };
         let Some((_, new_edges)) = self.retriangulate(t, layer, &star, &diagonals, &tris, None, site_pts) else { return false };
         self.site_vertex[site][layer] = usize::MAX;
-        self.rooms.get_mut().clear();
+        self.site_change(site);
         self.legalize(t, layer, new_edges, site_pts);
         true
     }
 
     /// The wires inside triangle `ti`, cached by the versions of its three edges.
-    pub fn local(&self, t: &LayerTri, layer: usize, ti: usize) -> Rc<Local> {
+    pub fn local(&self, t: &LayerTri, layer: usize, ti: usize) -> Arc<Local> {
         let tri = &t.tris[ti];
         let ver = tri.edges.map(|e| self.edge_version[layer][e]);
-        if let Some(Some((v, loc))) = self.cache.borrow()[layer].get(ti) {
+        if let Some(Some((v, loc))) = self.cache.lock()[layer].get(ti) {
             if *v == ver {
                 return loc.clone();
             }
         }
-        let loc = Rc::new(self.local_uncached(t, layer, ti));
-        let mut cache = self.cache.borrow_mut();
+        let loc = Arc::new(self.local_uncached(t, layer, ti));
+        let mut cache = self.cache.lock();
         if cache[layer].len() <= ti {
             cache[layer].resize(ti + 1, None);
         }
@@ -946,6 +989,11 @@ impl Sketch {
                         }
                         st => {
                             let Some(vv) = self.step_vertex(st, layer) else { continue };
+                            // (the vertex may be an end of the crossed edge: then both its
+                            // triangles have it, and the wire runs in one of them)
+                            if self.between(t, layer, c.wire, c.step.min(next)) != Some(ti) {
+                                continue;
+                            }
                             if let Some(k2) = (0..3).find(|&kk| tri.verts[kk] == vv) {
                                 let there = pos_of(BoundaryItem::Corner { k: k2 });
                                 chords.push((here.min(there), here.max(there)));
@@ -1005,16 +1053,6 @@ impl Sketch {
                 for &(c, d) in &loc.chords[i + 1..] {
                     if (a < c && c < b && b < d) || (c < a && a < d && d < b) {
                         crossing += 1;
-                        if std::env::var("ARCROUTE_CHECK").is_ok() {
-                            let who = |x: usize| match loc.items[x] {
-                                BoundaryItem::Cross { k, i } => {
-                                    let c = self.edges[layer][t.tris[ti].edges[k]].crossings[i];
-                                    format!("w{} s{} e{}", c.wire, c.step, t.tris[ti].edges[k])
-                                }
-                                it => format!("{:?}", it),
-                            };
-                            eprintln!("tri {} {:?}: chord {}-{} crosses {}-{}", ti, t.tris[ti].verts, who(a), who(b), who(c), who(d));
-                        }
                     }
                 }
             }

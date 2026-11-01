@@ -142,7 +142,7 @@ impl Router<'_> {
 
     /// Remove a wire and put its connection back into the queue; adjusts the gap indices of
     /// a pending path. Its vias stay vertices until `settle`.
-    fn rip_up(&mut self, wi: usize, pending: &mut Found) {
+    pub(super) fn rip_up(&mut self, wi: usize, pending: &mut Found) {
         // the wires attached to it dangle without it: at a branch node all its wires, at a via
         // of it the wires that end there
         let mut attached: Vec<usize> = Vec::new();
@@ -193,7 +193,7 @@ impl Router<'_> {
     }
 
     /// Route one connection, placing the new vias its path needs. Returns its wire.
-    fn route_conn(&mut self, ci: usize, with_conflicts: &mut Vec<String>) -> Option<usize> {
+    pub(super) fn route_conn(&mut self, ci: usize) -> Option<usize> {
         let (net, src, target) = (self.conns[ci].net, self.conns[ci].src, self.conns[ci].target);
         let mut reserved: Vec<usize> = Vec::new();
         let mut branched: Vec<(usize, usize)> = Vec::new();
@@ -202,21 +202,18 @@ impl Router<'_> {
             // the vias and branch nodes a round places are what the next one takes
             let Some(mut f) = self.search(net, src, target, round + 1 < VIA_ROUNDS) else { break };
             let victims = self.conflicts(net, &f);
-            if !victims.is_empty() {
-                with_conflicts.push(format!("{} ({} victims)", self.conn_name(ci), victims.len()));
-            }
             self.rip_all(victims, &mut f);
             let sites: Vec<usize> = f.steps.iter().filter_map(|s| if let Step::Via { site, .. } = *s { Some(site) } else { None }).collect();
             let new: Vec<usize> = sites.into_iter().filter(|&s| self.sketch.site_vertex[s].contains(&usize::MAX)).collect();
             if new.is_empty() && f.nodes.is_empty() {
-                // the band decides what fits: a wire it cannot lay goes (with history there),
-                // the wires beside it it pushes out are ripped like conflicts
+                // the band decides what fits: a wire it cannot lay or that breaks a rule goes
+                // (with history there), the wires beside it it pushes out are ripped like
+                // conflicts
                 let wi = self.commit(ci, &f);
-                let bad = self.unlaid(wi);
+                let bad = self.bad(wi);
                 if let Some(&(_, p)) = bad.iter().find(|x| x.0 == wi) {
                     self.blame(wi, p);
                     self.rip_up(wi, &mut Found::default());
-                    with_conflicts.push(format!("{}: not laid", self.conn_name(ci)));
                 } else {
                     let others: Vec<usize> = bad.iter().map(|x| x.0).collect();
                     self.rip_all(others, &mut Found::default());
@@ -287,10 +284,10 @@ impl Router<'_> {
         }
     }
 
-    /// Lay a new wire and the wires beside it (on the edges it crosses) with the band: the
-    /// wires it cannot lay (their corridors too narrow), with where. (How far the laid wires
-    /// keep from one another is the embedding's to settle, see `lay` in main.)
-    fn unlaid(&self, wi: usize) -> Vec<(usize, V)> {
+    /// Lay a new wire and the wires beside it (on the edges it crosses) with the band and
+    /// verify them: the wires it cannot lay (their corridors too narrow) or that break a rule,
+    /// with where (the same test `lay` in main makes on the whole board).
+    fn bad(&self, wi: usize) -> Vec<(usize, V)> {
         let mut only: HashSet<usize> = HashSet::default();
         only.insert(wi);
         for st in &self.sketch.wires[wi].steps {
@@ -298,7 +295,19 @@ impl Router<'_> {
                 only.extend(self.sketch.edges[layer][edge].crossings.iter().map(|c| c.wire));
             }
         }
-        crate::band::embed(self.board, &self.tris, &self.sketch, &self.sites.pts, &Default::default(), Some(&only)).failed
+        Self::bad_in(self.board, &self.lay_only(&only))
+    }
+
+    /// The given wires laid by the band (with the wires they nest with).
+    pub(super) fn lay_only(&self, only: &HashSet<usize>) -> crate::embed::Embedding {
+        crate::band::embed(self.board, &self.tris, &self.sketch, &self.sites.pts, &Default::default(), &Default::default(), Some(only))
+    }
+
+    /// The wires of an embedding the band could not lay or that break a rule, with where.
+    pub(super) fn bad_in(b: &Board, emb: &crate::embed::Embedding) -> Vec<(usize, V)> {
+        let mut bad = emb.failed.clone();
+        bad.extend(crate::embed::verify(b, emb).into_iter().flat_map(|v| v.wires.into_iter().map(move |w| (w, v.at))));
+        bad
     }
 
     /// Route all unrouted connections in passes (Freerouting style): every pass tries each
@@ -330,28 +339,18 @@ impl Router<'_> {
             let rips_before = self.rip_count;
             let mut routed = 0usize;
             let mut failed = 0usize;
-            let mut with_conflicts: Vec<String> = Vec::new();
             for &ci in &todo {
                 if t0.elapsed().as_secs_f64() > self.params.time_budget {
                     break;
                 }
-                if self.route_conn(ci, &mut with_conflicts).is_some() {
+                if self.route_conn(ci).is_some() {
                     routed += 1;
-                    continue;
-                }
-                self.conns[ci].fails += 1;
-                failed += 1;
-                if self.params.verbose || self.conns[ci].fails >= 3 {
-                    self.log.push(format!("pass {}: no path for {}", pass, self.conn_name(ci)));
+                } else {
+                    failed += 1;
                 }
             }
             let incomplete = self.open_count();
             eprintln!("  pass {} [{:.0}s]: {} tried, {} routed, {} failed, {} ripped, {} still open", pass, t0.elapsed().as_secs_f64(), todo.len(), routed, failed, self.rip_count - rips_before, incomplete);
-            if self.params.verbose || pass.is_multiple_of(10) {
-                for s in with_conflicts.iter().take(40) {
-                    eprintln!("      conflict: {}", s);
-                }
-            }
             if incomplete == 0 {
                 break;
             }
@@ -393,7 +392,7 @@ impl Router<'_> {
     }
 
     /// A connection by its net and pads, for the log.
-    fn conn_name(&self, ci: usize) -> String {
+    pub(super) fn conn_name(&self, ci: usize) -> String {
         let c = &self.conns[ci];
         let target = match c.target {
             Target::Plane => "plane".to_string(),
@@ -468,7 +467,6 @@ impl Router<'_> {
         self.conns[ci].len = f.geo_len;
         let w = Wire { net, width: self.board.width_of(net), steps: f.steps.clone(), alive: true };
         let wi = self.sketch.add_wire(w, &f.gaps);
-        self.check(&format!("adding wire {}", wi), Some(wi));
         self.conns[ci].wire = Some(wi);
         self.wire_conn.insert(wi, ci);
         wi

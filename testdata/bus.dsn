@@ -1,0 +1,102 @@
+(pcb bus
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property
+        (index 0)
+      )
+    )
+    (layer B.Cu
+      (type signal)
+      (property
+        (index 1)
+      )
+    )
+    (boundary
+      (path pcb 0  0 0  12000 0  12000 -12000  0 -12000  0 0)
+    )
+    (via "Via[0-1]_700:350_um")
+    (rule
+      (width 200)
+      (clearance 150)
+      (clearance 127 (type wire_wire))
+      (clearance 127 (type smd_wire))
+      (clearance 200 (type pin_wire))
+      (clearance 127 (type via_via))
+      (clearance 127 (type pin_via))
+      (clearance 300 (type wire_area))
+    )
+  )
+  (placement
+    (component row
+      (place A 6000 -2000 front 0)
+      (place B 6000 -10000 front 0)
+    )
+  )
+  (library
+    (image row
+      (pin Rect[T]Pad_300x1200_um 1 -1750 0)
+      (pin Rect[T]Pad_300x1200_um 2 -1250 0)
+      (pin Rect[T]Pad_300x1200_um 3 -750 0)
+      (pin Rect[T]Pad_300x1200_um 4 -250 0)
+      (pin Rect[T]Pad_300x1200_um 5 250 0)
+      (pin Rect[T]Pad_300x1200_um 6 750 0)
+      (pin Rect[T]Pad_300x1200_um 7 1250 0)
+      (pin Rect[T]Pad_300x1200_um 8 1750 0)
+    )
+    (padstack Rect[T]Pad_300x1200_um
+      (shape (rect F.Cu -150 -600 150 600))
+      (attach off)
+    )
+    (padstack "Via[0-1]_700:350_um"
+      (shape (circle F.Cu 700))
+      (shape (circle B.Cu 700))
+      (attach off)
+    )
+  )
+  (network
+    (net D0
+      (pins A-1 B-8)
+    )
+    (net D1
+      (pins A-2 B-7)
+    )
+    (net D2
+      (pins A-3 B-6)
+    )
+    (net D3
+      (pins A-4 B-5)
+    )
+    (net D4
+      (pins A-5 B-4)
+    )
+    (net D5
+      (pins A-6 B-3)
+    )
+    (net D6
+      (pins A-7 B-2)
+    )
+    (net D7
+      (pins A-8 B-1)
+    )
+    (class Signal D0 D1 D2 D3 D4 D5 D6 D7
+      (circuit
+        (use_via "Via[0-1]_700:350_um")
+      )
+      (rule
+      (width 200)
+      (clearance 150)
+      (clearance 127 (type wire_wire))
+      (clearance 127 (type smd_wire))
+      (clearance 200 (type pin_wire))
+      (clearance 127 (type via_via))
+      (clearance 127 (type pin_via))
+      (clearance 300 (type wire_area))
+      )
+    )
+  )
+  (wiring
+  )
+)

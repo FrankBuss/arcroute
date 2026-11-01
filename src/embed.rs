@@ -4,6 +4,7 @@
 use crate::board::{Board, ObstacleKind};
 use crate::geom::{seg_seg_dist, V};
 use crate::rules::Obj;
+use rayon::prelude::*;
 use rstar::{RTree, RTreeObject, AABB};
 use rustc_hash::FxHashSet;
 
@@ -72,14 +73,6 @@ impl Item {
             Obj::Via
         }
     }
-
-    fn describe(&self) -> String {
-        if self.layer.is_none() {
-            format!("via ({:.3},{:.3})", self.a.x, -self.a.y)
-        } else {
-            format!("({:.3},{:.3})-({:.3},{:.3})", self.a.x, -self.a.y, self.b.x, -self.b.y)
-        }
-    }
 }
 
 impl RTreeObject for Item {
@@ -89,20 +82,19 @@ impl RTreeObject for Item {
     }
 }
 
+/// A rule broken: by these wires, there.
 #[derive(Debug, Clone)]
 pub struct Violation {
     pub wires: Vec<usize>,
     pub at: V,
-    pub what: String,
 }
 
 /// Pieces every arc chord is measured in.
 const ARC_SUB: usize = 8;
 
-/// Check the embedded geometry against itself, the board obstacles and the board outline with
-/// the exact clearance rules (no margin). Returns the violations.
-pub fn verify(b: &Board, emb: &Embedding) -> Vec<Violation> {
-    let reach = b.rules.max_clearance();
+/// The copper of an embedding as items: every chord of its wires (arcs on finer chords, with
+/// their bulge) and every via.
+fn copper_items(b: &Board, emb: &Embedding) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     for (wi, w) in emb.wires.iter().enumerate() {
         for pc in &w.pieces {
@@ -133,82 +125,72 @@ pub fn verify(b: &Board, emb: &Embedding) -> Vec<Violation> {
             items.push(Item { id: items.len(), wire: wi, net: w.net, layer: None, a: v.at, b: v.at, half: r, bb: AABB::from_point([v.at.x, v.at.y]) });
         }
     }
-    // the box around an item as far as copper can be too close to it
+    items
+}
+
+/// The box around an item as far as m.
+fn near(it: &Item, m: f64) -> AABB<[f64; 2]> {
+    let (lo, hi) = (it.bb.lower(), it.bb.upper());
+    AABB::from_corners([lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m])
+}
+
+/// Check the embedded geometry against itself, the board obstacles and the board outline with
+/// the exact clearance rules (no margin). Returns the violations.
+pub fn verify(b: &Board, emb: &Embedding) -> Vec<Violation> {
+    let reach = b.rules.max_clearance();
+    let items = copper_items(b, emb);
+    // as far as copper can be too close to an item
     let widest = items.iter().map(|it| it.half).fold(0.0, f64::max);
-    let near = |it: &Item, m: f64| {
-        let (lo, hi) = (it.bb.lower(), it.bb.upper());
-        AABB::from_corners([lo[0] - m, lo[1] - m], [hi[0] + m, hi[1] + m])
-    };
     let tree = RTree::bulk_load(items.clone());
-    let mut out: Vec<Violation> = Vec::new();
-    // one violation per pair of wires, per wire and obstacle, per wire and the outline
-    let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
-    for it in items.iter() {
-        // every pair once
-        for ot in tree.locate_in_envelope_intersecting(near(it, it.half + widest + reach)).filter(|ot| ot.id > it.id) {
-            if ot.net == it.net {
-                continue;
-            }
-            if let (Some(l1), Some(l2)) = (it.layer, ot.layer) {
-                if l1 != l2 {
-                    continue;
-                }
-            }
-            let key = (it.wire.min(ot.wire), it.wire.max(ot.wire));
-            if seen.contains(&key) {
-                continue;
-            }
-            let d = seg_seg_dist(it.a, it.b, ot.a, ot.b);
-            let need = it.half + ot.half + b.clearance(Some(it.net), it.obj(), Some(ot.net), ot.obj());
-            if d < need - 1e-6 {
-                seen.insert(key);
-                out.push(Violation { wires: vec![it.wire, ot.wire], at: it.a.lerp(it.b, 0.5), what: format!("{} vs {}: {:.3} < {:.3} [{} vs {}]", b.nets[it.net].name, b.nets[ot.net].name, d, need, it.describe(), ot.describe()) });
-            }
-        }
-    }
-    // against obstacles
     let all: Vec<usize> = (0..b.obstacles.len()).collect();
     let oindex = crate::tri::obstacle_index(b, &all);
-    let mut seen_obstacle: FxHashSet<(usize, usize)> = FxHashSet::default();
-    let mut seen_outline: FxHashSet<usize> = FxHashSet::default();
-    for it in &items {
-        for ob in oindex.locate_in_envelope_intersecting(near(it, it.half + reach)) {
-            let oi = ob.obstacle;
-            let o = &b.obstacles[oi];
-            if b.own_copper(oi, it.net) || seen_obstacle.contains(&(it.wire, oi)) {
-                continue;
-            }
-            if let (Some(l1), Some(l2)) = (it.layer, o.layer) {
-                if l1 != l2 {
+    // what a violation is one of: a pair of wires, a wire and an obstacle, a wire and the
+    // outline (one violation of each)
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Of {
+        Wires(usize, usize),
+        Obstacle(usize, usize),
+        Outline(usize),
+    }
+    // every item on its own (in parallel), each violation it is in once
+    let found: Vec<Vec<(Of, Violation)>> = items
+        .par_iter()
+        .map(|it| {
+            let mut out: Vec<(Of, Violation)> = Vec::new();
+            let mut seen: FxHashSet<Of> = FxHashSet::default();
+            let mut add = |of: Of, wires: Vec<usize>, d: f64, need: f64| {
+                if d < need - 1e-6 && seen.insert(of) {
+                    out.push((of, Violation { wires, at: it.a.lerp(it.b, 0.5) }));
+                }
+            };
+            // every pair once
+            for ot in tree.locate_in_envelope_intersecting(near(it, it.half + widest + reach)).filter(|ot| ot.id > it.id) {
+                if ot.net == it.net || it.layer.zip(ot.layer).is_some_and(|(l1, l2)| l1 != l2) {
                     continue;
                 }
+                let need = it.half + ot.half + b.clearance(Some(it.net), it.obj(), Some(ot.net), ot.obj());
+                add(Of::Wires(it.wire.min(ot.wire), it.wire.max(ot.wire)), vec![it.wire, ot.wire], seg_seg_dist(it.a, it.b, ot.a, ot.b), need);
             }
-            match (o.kind, it.obj()) {
-                (ObstacleKind::ViaKeepout, Obj::Wire) | (ObstacleKind::WireKeepout, Obj::Via) => continue,
-                _ => {}
+            for ob in oindex.locate_in_envelope_intersecting(near(it, it.half + reach)) {
+                let oi = ob.obstacle;
+                let o = &b.obstacles[oi];
+                if b.own_copper(oi, it.net) || it.layer.zip(o.layer).is_some_and(|(l1, l2)| l1 != l2) {
+                    continue;
+                }
+                if matches!((o.kind, it.obj()), (ObstacleKind::ViaKeepout, Obj::Wire) | (ObstacleKind::WireKeepout, Obj::Via)) {
+                    continue;
+                }
+                let need = it.half + b.clearance(Some(it.net), it.obj(), o.net, b.obstacle_obj(oi));
+                let d = if it.layer.is_none() { o.poly.dist(it.a) } else { o.poly.seg_dist(it.a, it.b) };
+                add(Of::Obstacle(it.wire, oi), vec![it.wire], d, need);
             }
-            let need = it.half + b.clearance(Some(it.net), it.obj(), o.net, b.obstacle_obj(oi));
-            let d = if it.layer.is_none() { o.poly.dist(it.a) } else { o.poly.seg_dist(it.a, it.b) };
-            if d < need - 1e-6 {
-                seen_obstacle.insert((it.wire, oi));
-                let label = match o.kind {
-                    ObstacleKind::Pad(pi) => format!("pad {}", b.pads[pi].name()),
-                    k => format!("{:?}", k).to_lowercase(),
-                };
-                out.push(Violation { wires: vec![it.wire], at: it.a.lerp(it.b, 0.5), what: format!("{} vs {}: {:.3} < {:.3} [{} w {:.3}]", b.nets[it.net].name, label, d, need, it.describe(), 2.0 * it.half) });
-            }
-        }
-        // board outline
-        if seen_outline.contains(&it.wire) {
-            continue;
-        }
-        let need = it.half + b.clearance(Some(it.net), it.obj(), None, Obj::Area);
-        let d = b.outline.edges().map(|(p, q)| seg_seg_dist(it.a, it.b, p, q)).fold(f64::INFINITY, f64::min);
-        if d < need - 1e-6 {
-            seen_outline.insert(it.wire);
-            out.push(Violation { wires: vec![it.wire], at: it.a, what: format!("{} vs board edge: {:.3} < {:.3} [{}]", b.nets[it.net].name, d, need, it.describe()) });
-        }
-    }
+            let need = it.half + b.clearance(Some(it.net), it.obj(), None, Obj::Area);
+            add(Of::Outline(it.wire), vec![it.wire], b.outline.edges().map(|(p, q)| seg_seg_dist(it.a, it.b, p, q)).fold(f64::INFINITY, f64::min), need);
+            out
+        })
+        .collect();
+    let mut seen: FxHashSet<Of> = FxHashSet::default();
+    let mut out: Vec<Violation> = found.into_iter().flatten().filter_map(|(of, v)| seen.insert(of).then_some(v)).collect();
     out.extend(pad_exits(b, emb));
     out
 }
@@ -243,11 +225,78 @@ pub fn pad_exits(b: &Board, emb: &Embedding) -> Vec<Violation> {
         for (i, &(wa, da)) in ex.iter().enumerate() {
             for &(wb, db) in &ex[i + 1..] {
                 if da.dot(db) > 0.0 {
-                    let pad = &b.pads[pi];
-                    out.push(Violation { wires: vec![wa, wb], at: pad.center, what: format!("{}: two wires leave pad {} side by side ({:.0} degrees apart)", b.nets[emb.wires[wa].net].name, pad.name(), da.dot(db).clamp(-1.0, 1.0).acos().to_degrees()) });
+                    out.push(Violation { wires: vec![wa, wb], at: b.pads[pi].center });
                 }
             }
         }
     }
     out
+}
+
+/// How many connections the embedded copper is short of joining every net (as KiCad counts
+/// its unconnected items): pieces join their two ends, a via joins all layers at its point, a
+/// piece end inside a pad of its net joins that pad, and a plane joins the vias and the through
+/// hole pads of its net. Per net: its parts with pads, less one.
+pub fn unconnected(b: &Board, emb: &Embedding) -> usize {
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut r = x;
+        while parent[r] != r {
+            r = parent[r];
+        }
+        parent[x] = r;
+        r
+    }
+    // every net on its own, in parallel
+    b.nets.par_iter().enumerate().filter(|(_, n)| n.pads.len() >= 2).map(|(ni, net)| {
+        // items: the net's pads, the plane, then points (by position and layer)
+        let plane = net.pads.len();
+        let mut parent: Vec<usize> = (0..=plane).collect();
+        let mut points: rustc_hash::FxHashMap<(i64, i64, usize), usize> = Default::default();
+        let mut at = |parent: &mut Vec<usize>, p: V, layer: usize| -> usize {
+            let key = ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, layer);
+            *points.entry(key).or_insert_with(|| {
+                parent.push(parent.len());
+                parent.len() - 1
+            })
+        };
+        let join = |parent: &mut Vec<usize>, x: usize, y: usize| {
+            let (a, c) = (find(parent, x), find(parent, y));
+            parent[a] = c;
+        };
+        let has_plane = !net.plane_layers.is_empty();
+        for (i, &pi) in net.pads.iter().enumerate() {
+            if has_plane && b.pads[pi].through_hole {
+                join(&mut parent, i, plane);
+            }
+        }
+        for w in emb.wires.iter().filter(|w| w.net == ni) {
+            for pc in &w.pieces {
+                let (Some(&s), Some(&e)) = (pc.pts.first(), pc.pts.last()) else { continue };
+                let (xs, xe) = (at(&mut parent, s, pc.layer), at(&mut parent, e, pc.layer));
+                join(&mut parent, xs, xe);
+                for (p, x) in [(s, xs), (e, xe)] {
+                    for (i, &pi) in net.pads.iter().enumerate() {
+                        if b.pads[pi].shapes.iter().any(|(l, poly)| *l == pc.layer && poly.contains(p)) {
+                            join(&mut parent, i, x);
+                        }
+                    }
+                }
+            }
+            for v in &w.vias {
+                let x = at(&mut parent, v.at, usize::MAX);
+                for l in 0..b.layers.len() {
+                    let y = at(&mut parent, v.at, l);
+                    join(&mut parent, x, y);
+                }
+                if has_plane {
+                    join(&mut parent, x, plane);
+                }
+            }
+        }
+        let mut parts: Vec<usize> = (0..net.pads.len()).map(|i| find(&mut parent, i)).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        parts.len() - 1
+    })
+    .sum()
 }

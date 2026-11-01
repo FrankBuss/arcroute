@@ -143,13 +143,13 @@ impl Router<'_> {
     /// The moves from gaps of triangle `ti` in region set `regions` to the gaps of its edges
     /// other than `skip` (an edge slot): (node, step cost, point).
     #[allow(clippy::too_many_arguments)]
-    fn gap_moves(&self, ctx: &SearchCtx, tl: usize, ti: usize, here: V, regions: &[usize], only: Option<usize>, skip: Option<usize>, cache: &mut SearchCache, out: &mut Vec<(Node, f64, V)>) {
+    fn gap_moves(&self, ctx: &SearchCtx, tl: usize, ti: usize, here: V, regions: &[usize], skip: Option<usize>, cache: &mut SearchCache, out: &mut Vec<(Node, f64, V)>) {
         let t = &self.tris[tl];
         let loc = self.sketch.local(t, tl, ti);
         let tri = &t.tris[ti];
         for (j, it) in loc.items.iter().enumerate() {
             let BoundaryItem::Gap { k, g } = *it else { continue };
-            if Some(k) == skip || only.is_some_and(|o| o != k) || !regions.contains(&loc.region[j]) {
+            if Some(k) == skip || !regions.contains(&loc.region[j]) {
                 continue;
             }
             let e2 = tri.edges[k];
@@ -164,14 +164,20 @@ impl Router<'_> {
     /// The moves from a node: (node, step cost, point).
     fn expand(&self, ctx: &SearchCtx, node: Node, here: V, cache: &mut SearchCache, out: &mut Vec<(Node, f64, V)>) {
         let pts = &self.sites.pts;
+        // a plane fanout ends at the via it arrives at: a new one costs a via (an existing one
+        // of its net nothing more), as the board's cost counts it (see `improve`)
         let via_pen = |site: usize, cache: &mut SearchCache| -> Option<f64> {
             let pen = self.via_penalty(site, ctx.net, cache)?;
-            Some(if ctx.to_plane { pen + 0.8 * self.sites.blocking[site] as f64 } else { pen })
+            Some(if ctx.to_plane {
+                let made = if self.sketch.site_wires[site].is_empty() { self.params.via_cost } else { 0.0 };
+                pen + made + 0.8 * self.sites.blocking[site] as f64
+            } else {
+                pen
+            })
         };
         match node {
             Node::Gap { layer: tl, edge, gap, into } => {
                 let t = &self.tris[tl];
-                let (ea, eb) = (t.edges[edge].a, t.edges[edge].b);
                 // onwards only (going back into the triangle it came from would be a U-turn)
                 for ti in [into] {
                     if t.tris[ti].blocked.is_some() {
@@ -182,12 +188,13 @@ impl Router<'_> {
                     let loc = self.sketch.local(t, tl, ti);
                     let Some(idx) = loc.items.iter().position(|it| *it == BoundaryItem::Gap { k: k_here, g: gap }) else { continue };
                     let r = loc.region[idx];
-                    self.gap_moves(ctx, tl, ti, here, &[r], None, Some(k_here), cache, out);
-                    // the vias at its corners
+                    self.gap_moves(ctx, tl, ti, here, &[r], Some(k_here), cache, out);
+                    // the vias and branch nodes at its corners (also at the ends of the edge
+                    // crossed: the wire reaches them in this triangle)
                     for k in 0..3 {
                         let vi = tri.verts[k];
                         let Some(site) = t.verts[vi].site else { continue };
-                        if vi == ea || vi == eb || !loc.corner_regions[k].contains(&r) {
+                        if !loc.corner_regions[k].contains(&r) {
                             continue;
                         }
                         let Some(pen) = via_pen(site, cache) else { continue };
@@ -229,7 +236,7 @@ impl Router<'_> {
                 let t = &self.tris[tl];
                 if let Some(ti) = self.sketch.between(t, tl, wire, step) {
                     let regions = self.chord_regions(tl, ti, wire, step);
-                    self.gap_moves(ctx, tl, ti, here, &regions, None, None, cache, out);
+                    self.gap_moves(ctx, tl, ti, here, &regions, None, cache, out);
                 }
             }
             Node::Site { site, layer: tl, changed: true } => {
@@ -239,7 +246,7 @@ impl Router<'_> {
                     // a free site: into the region it lies in
                     let ti = t.site_tri[site];
                     let r = self.sketch.local(t, tl, ti).region[self.site_gap(tl, site, cache)];
-                    self.gap_moves(ctx, tl, ti, here, &[r], None, None, cache, out);
+                    self.gap_moves(ctx, tl, ti, here, &[r], None, cache, out);
                     return;
                 }
                 let mut seen: HashSet<usize> = HashSet::default();
@@ -248,9 +255,11 @@ impl Router<'_> {
                         if !seen.insert(ti) || !t.is_free(ti) {
                             continue;
                         }
+                        // across any side of the triangle from the regions at the vertex (a side
+                        // at the vertex too: the wire leaves it in this triangle)
                         let k_here = (0..3).find(|&k| t.tris[ti].verts[k] == vi).unwrap();
                         let loc = self.sketch.local(t, tl, ti);
-                        self.gap_moves(ctx, tl, ti, here, &loc.corner_regions[k_here], Some((k_here + 1) % 3), None, cache, out);
+                        self.gap_moves(ctx, tl, ti, here, &loc.corner_regions[k_here], None, cache, out);
                     }
                 }
             }
@@ -442,7 +451,9 @@ impl Router<'_> {
                     goal = Some((node, Goal::Vertex));
                     break;
                 }
-                Node::Site { changed: false, .. } if to_plane => {
+                // a plane fanout ends at a via of its own (one no wire uses yet) while routing:
+                // the improvement passes join fanouts at shared vias where that is better
+                Node::Site { site, changed: false, .. } if to_plane && (self.share_vias || self.sketch.site_wires[site].is_empty()) => {
                     goal = Some((node, Goal::Plane));
                     break;
                 }
@@ -477,7 +488,20 @@ impl Router<'_> {
                     (_, Node::Site { site, .. }) => on_path_site(site),
                     (_, Node::Branch { .. }) => false,
                 };
-                if again {
+                // from one end of an edge across it to its other end: on which side of the edge
+                // the wire runs at each end is lost (the steps cannot hold it)
+                let across_to_end = match (node, next, settled[here_idx as usize].1) {
+                    (Node::Gap { layer, edge, .. }, Node::Site { site, .. }, up) if up != NONE => match settled[up as usize].0 {
+                        Node::Site { site: s0, layer: l0, .. } if l0 == layer => {
+                            let (e, sv) = (&self.tris[layer].edges[edge], &self.sketch.site_vertex);
+                            let ends = [e.a, e.b];
+                            ends.contains(&sv[s0][layer]) && ends.contains(&sv[site][layer])
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if again || across_to_end {
                     continue;
                 }
                 let nc = cost + step_cost;
@@ -627,12 +651,13 @@ impl Router<'_> {
         out
     }
 
-    /// Union-find over the pads of a net through its routed connections; returns the component
-    /// id of every pad of the net (index into net.pads) and the wires with their component.
+    /// The connected parts of a net as its wires join them: a union-find over its pads and the
+    /// vias and branch nodes its wires end at or pass. Returns the part of every pad of the net
+    /// (by index into net.pads) and every wire of the net with its part.
     fn net_components(&self, net: usize) -> (Vec<usize>, Vec<(usize, usize)>) {
         let pads = &self.board.nets[net].pads;
-        let idx = |p: usize| pads.iter().position(|&q| q == p).unwrap_or(usize::MAX);
         let mut parent: Vec<usize> = (0..pads.len()).collect();
+        let mut site_item: HashMap<usize, usize> = HashMap::default();
         fn find(parent: &mut [usize], x: usize) -> usize {
             let mut r = x;
             while parent[r] != r {
@@ -646,30 +671,29 @@ impl Router<'_> {
             }
             r
         }
-        // (wire, representative pad index) before union, resolved after all unions
-        let mut wire_pad: Vec<(usize, usize)> = Vec::new();
-        for c in &self.conns {
-            if c.net != net {
-                continue;
+        let mut wires: Vec<(usize, usize)> = Vec::new();
+        for (wi, w) in self.sketch.wires.iter().enumerate().filter(|(_, w)| w.alive && w.net == net) {
+            let items: Vec<usize> = w
+                .steps
+                .iter()
+                .filter_map(|st| match *st {
+                    Step::PadStart(p) | Step::PadEnd(p) => pads.iter().position(|&q| q == p),
+                    Step::Via { site, .. } | Step::Node { site, .. } => Some(*site_item.entry(site).or_insert_with(|| {
+                        parent.push(parent.len());
+                        parent.len() - 1
+                    })),
+                    Step::Cross { .. } => None,
+                })
+                .collect();
+            let Some(&first) = items.first() else { continue };
+            for &x in &items[1..] {
+                let (a, b) = (find(&mut parent, first), find(&mut parent, x));
+                parent[a] = b;
             }
-            let Some(wi) = c.wire else { continue };
-            let s = idx(c.src);
-            if s == usize::MAX {
-                continue;
-            }
-            wire_pad.push((wi, s));
-            if let Target::Pad(p) = c.target {
-                let d = idx(p);
-                if d != usize::MAX {
-                    let (a, b) = (find(&mut parent, s), find(&mut parent, d));
-                    if a != b {
-                        parent[a] = b;
-                    }
-                }
-            }
+            wires.push((wi, first));
         }
         let comp: Vec<usize> = (0..pads.len()).map(|i| find(&mut parent, i)).collect();
-        let wires: Vec<(usize, usize)> = wire_pad.into_iter().map(|(w, s)| (w, comp[s])).collect();
+        let wires = wires.into_iter().map(|(w, x)| (w, find(&mut parent, x))).collect();
         (comp, wires)
     }
 }

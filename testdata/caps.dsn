@@ -1,0 +1,122 @@
+(pcb caps
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property
+        (index 0)
+      )
+    )
+    (layer GND
+      (type power)
+      (property
+        (index 1)
+      )
+    )
+    (layer PWR
+      (type power)
+      (property
+        (index 2)
+      )
+    )
+    (layer B.Cu
+      (type signal)
+      (property
+        (index 3)
+      )
+    )
+    (boundary
+      (path pcb 0  0 0  10000 0  10000 -8000  0 -8000  0 0)
+    )
+    (plane G (polygon GND 0  0 0  10000 0  10000 -8000  0 -8000  0 0))
+    (via "Via[0-3]_700:350_um")
+    (rule
+      (width 200)
+      (clearance 150)
+      (clearance 127 (type wire_wire))
+      (clearance 127 (type smd_wire))
+      (clearance 200 (type pin_wire))
+      (clearance 127 (type via_via))
+      (clearance 127 (type pin_via))
+      (clearance 300 (type wire_area))
+    )
+  )
+  (placement
+    (component cap
+      (place C1 4000 -4000 front 0)
+      (place C2 6000 -4000 front 0)
+    )
+    (component pad
+      (place S1 4000 -1000 front 0)
+      (place S2 6000 -1000 front 0)
+    )
+  )
+  (library
+    (image cap
+      (pin Rect[T]Pad_950x900_um 1 0 775)
+      (pin Rect[T]Pad_950x900_um 2 0 -775)
+    )
+    (image pad
+      (pin Rect[T]Pad_600x600_um 1 0 0)
+    )
+    (padstack Rect[T]Pad_950x900_um
+      (shape (rect F.Cu -475 -450 475 450))
+      (attach off)
+    )
+    (padstack Rect[T]Pad_600x600_um
+      (shape (rect F.Cu -300 -300 300 300))
+      (attach off)
+    )
+    (padstack "Via[0-3]_700:350_um"
+      (shape (circle F.Cu 700))
+      (shape (circle GND 700))
+      (shape (circle PWR 700))
+      (shape (circle B.Cu 700))
+      (attach off)
+    )
+  )
+  (network
+    (net G
+      (pins C1-2 C2-2)
+    )
+    (net S1
+      (pins C1-1 S1-1)
+    )
+    (net S2
+      (pins C2-1 S2-1)
+    )
+    (class Power G
+      (circuit
+        (use_via "Via[0-3]_700:350_um")
+      )
+      (rule
+      (width 400)
+      (clearance 150)
+      (clearance 127 (type wire_wire))
+      (clearance 127 (type smd_wire))
+      (clearance 200 (type pin_wire))
+      (clearance 127 (type via_via))
+      (clearance 127 (type pin_via))
+      (clearance 300 (type wire_area))
+      )
+    )
+    (class Signal S1 S2
+      (circuit
+        (use_via "Via[0-3]_700:350_um")
+      )
+      (rule
+      (width 200)
+      (clearance 150)
+      (clearance 127 (type wire_wire))
+      (clearance 127 (type smd_wire))
+      (clearance 200 (type pin_wire))
+      (clearance 127 (type via_via))
+      (clearance 127 (type pin_via))
+      (clearance 300 (type wire_area))
+      )
+    )
+  )
+  (wiring
+  )
+)

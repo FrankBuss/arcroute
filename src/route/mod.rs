@@ -28,7 +28,6 @@ pub struct RouteParams {
     pub ripup_cost: f64,
     pub history_cost: f64,
     pub max_expansions: usize,
-    pub verbose: bool,
     /// seconds after which the negotiation stops
     pub time_budget: f64,
     pub seed: u64,
@@ -36,7 +35,7 @@ pub struct RouteParams {
 
 impl Default for RouteParams {
     fn default() -> Self {
-        RouteParams { via_cost: 12.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, verbose: false, time_budget: 240.0, seed: 1 }
+        RouteParams { via_cost: 12.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, seed: 1 }
     }
 }
 
@@ -55,7 +54,6 @@ pub struct Conn {
     pub rips: usize,
     /// given up (the band could not lay its wire): not routed again
     given_up: bool,
-    fails: usize,
     /// straight distance of the connection
     straight: f64,
     /// geometric length of the routed sketch path
@@ -64,6 +62,7 @@ pub struct Conn {
     rand: f64,
 }
 
+#[derive(Clone)]
 pub struct Router<'a> {
     board: &'a Board,
     /// the triangulation of every signal layer
@@ -82,6 +81,8 @@ pub struct Router<'a> {
     rng: u64,
     /// via sites no wire uses any more whose vertices are still to be removed
     orphans: Vec<usize>,
+    /// whether a plane fanout may end at a via other wires use (see `improve`)
+    share_vias: bool,
 }
 
 /// A path a search found.
@@ -96,6 +97,7 @@ struct Found {
     nodes: Vec<(usize, usize, usize)>,
 }
 
+mod improve;
 mod negotiate;
 mod search;
 mod vertices;
@@ -149,6 +151,7 @@ impl<'a> Router<'a> {
             rip_count: 0,
             rng: seed,
             orphans: Vec::new(),
+            share_vias: false,
         }
     }
 
@@ -193,7 +196,7 @@ impl<'a> Router<'a> {
             if !net.plane_layers.is_empty() {
                 for &pi in &net.pads {
                     if !self.board.pads[pi].through_hole {
-                        self.conns.push(Conn { net: ni, src: pi, target: Target::Plane, wire: None, rips: 0, given_up: false, fails: 0, straight: 0.0, len: 0.0, rand: 1.0 });
+                        self.conns.push(Conn { net: ni, src: pi, target: Target::Plane, wire: None, rips: 0, given_up: false, straight: 0.0, len: 0.0, rand: 1.0 });
                     }
                 }
                 continue;
@@ -224,24 +227,7 @@ impl<'a> Router<'a> {
                 let (_, i, j) = best.unwrap();
                 in_tree[j] = true;
                 let straight = self.board.pads[pads[i]].center.dist(self.board.pads[pads[j]].center);
-                self.conns.push(Conn { net: ni, src: pads[i], target: Target::Pad(pads[j]), wire: None, rips: 0, given_up: false, fails: 0, straight, len: 0.0, rand: 1.0 });
-            }
-        }
-    }
-
-    /// With ARCROUTE_CHECK set, stop at the first edit that leaves the sketch inconsistent
-    /// (showing the steps of the wire it concerns, if any).
-    fn check(&self, what: &str, wire: Option<usize>) {
-        if std::env::var("ARCROUTE_CHECK").is_err() {
-            return;
-        }
-        for (tl, t) in self.tris.iter().enumerate() {
-            let (crossing, loose) = self.sketch.defects(t, tl);
-            if crossing + loose > 0 {
-                if let Some(wi) = wire {
-                    eprintln!("wire {} steps {:?}", wi, self.sketch.wires[wi].steps);
-                }
-                panic!("after {}: layer {}: {} crossing chords, {} loose steps", what, tl, crossing, loose);
+                self.conns.push(Conn { net: ni, src: pads[i], target: Target::Pad(pads[j]), wire: None, rips: 0, given_up: false, straight, len: 0.0, rand: 1.0 });
             }
         }
     }
@@ -249,30 +235,5 @@ impl<'a> Router<'a> {
     /// Connections without a wire.
     pub fn open_count(&self) -> usize {
         self.conns.iter().filter(|c| c.wire.is_none()).count()
-    }
-
-    /// Edges whose room is exceeded after routing (for reporting): count and total missing.
-    pub fn overflow_report(&self) -> (usize, f64) {
-        let mut n = 0;
-        let mut total = 0.0;
-        for (tl, t) in self.tris.iter().enumerate() {
-            for (ei, es) in self.sketch.edges[tl].iter().enumerate() {
-                if es.crossings.is_empty() || !t.edges[ei].alive {
-                    continue;
-                }
-                let left = self.sketch.room(self.board, t, tl, ei, None, &Assume::default());
-                if left < -1e-6 {
-                    n += 1;
-                    total += -left;
-                    if self.params.verbose {
-                        let e = &t.edges[ei];
-                        let (pa, pb) = (t.verts[e.a].p, t.verts[e.b].p);
-                        let names: Vec<&str> = es.crossings.iter().map(|c| self.board.nets[self.sketch.wires[c.wire].net].name.as_str()).collect();
-                        eprintln!("over full: layer {} ({:.3},{:.3})-({:.3},{:.3}) len {:.3} missing {:.3}: {}", tl, pa.x, -pa.y, pb.x, -pb.y, e.len, -left, names.join(" "));
-                    }
-                }
-            }
-        }
-        (n, total)
     }
 }

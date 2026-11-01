@@ -25,7 +25,6 @@ impl Router<'_> {
         }
         let site = self.add_site(p, layer, ti);
         if self.sketch.insert_node(&mut self.tris[layer], layer, site, &self.sites.pts, w, i) {
-            self.check(&format!("inserting branch node {} on layer {}", site, layer), Some(w));
             Some(site)
         } else {
             // the site is no place for anything
@@ -90,7 +89,6 @@ impl Router<'_> {
     pub(super) fn place_via(&mut self, site: usize, net: usize) -> bool {
         for tl in 0..self.tris.len() {
             let ok = self.sketch.insert_via(&mut self.tris[tl], tl, site, &self.sites.pts);
-            self.check(&format!("inserting via {} on layer {}", site, tl), None);
             if !ok {
                 for l in 0..tl {
                     if !self.sketch.remove_via(&mut self.tris[l], l, site, &self.sites.pts) {
@@ -114,7 +112,6 @@ impl Router<'_> {
                     for tl in 0..self.tris.len() {
                         // where it cannot go it stays a vertex without copper
                         self.sketch.remove_via(&mut self.tris[tl], tl, s, &self.sites.pts);
-                        self.check(&format!("removing via {} on layer {}", s, tl), None);
                     }
                 }
             }

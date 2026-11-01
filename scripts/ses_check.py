@@ -52,6 +52,8 @@ d = json.load(open(out))
 v = d.get('violations', [])
 print('violations', len(v), dict(Counter(x['type'] for x in v)))
 print('unconnected', len(d.get('unconnected_items', [])))
+for x in d.get('unconnected_items', [])[:10]:
+    print('  unconnected: %s' % '; '.join('%s @ (%.3f, %.3f)' % (i.get('description', '')[:60], i['pos']['x'], i['pos']['y']) for i in x.get('items', [])))
 seen = Counter()
 for x in v:
     if seen[x['type']] < 3:
