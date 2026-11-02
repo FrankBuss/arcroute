@@ -134,13 +134,13 @@ impl Router<'_> {
         }
     }
 
-    /// The congestion history `h` as the search prices it: none in the improvement passes.
+    /// The congestion history `h` as the search prices it (see `Phase::prices_history`).
     fn history(&self, h: f64) -> f64 {
-        if self.improving { 0.0 } else { h }
+        if self.phase.prices_history() { h } else { 0.0 }
     }
 
     /// Cost of crossing an edge at a gap: history plus the price of the wires to rip when it
-    /// does not fit. None when it never fits.
+    /// does not fit. None when it never fits or is banned.
     fn edge_penalty(&self, tl: usize, edge: usize, ins: &Insert, cache: &mut SearchCache) -> Option<f64> {
         *cache.edge.entry((tl, edge, ins.gap, ins.half.to_bits())).or_insert_with(|| self.edge_penalty_uncached(tl, edge, ins))
     }
@@ -153,7 +153,7 @@ impl Router<'_> {
 
     fn edge_penalty_uncached(&self, tl: usize, edge: usize, ins: &Insert) -> Option<f64> {
         let t = &self.tris[tl];
-        if !self.sketch.passable(self.board, t, tl, edge, ins.who, ins.half) {
+        if self.banned.edges.contains(&(tl, edge)) || !self.sketch.passable(self.board, t, tl, edge, ins.who, ins.half) {
             return None;
         }
         let hist = self.history(self.sketch.edges[tl][edge].history);
@@ -174,8 +174,12 @@ impl Router<'_> {
 
     /// Price of a via of `net` at `site` (0 for its own via): the history of the site, the
     /// wires of conflicting vias and, on every layer where it is not a vertex yet, the wires
-    /// around it that would lose their room. None where no via can go.
+    /// around it that would lose their room. None where no via can go (banned, or a wire it
+    /// would rip is locked).
     fn via_penalty(&self, site: usize, net: usize, cache: &mut SearchCache) -> Option<f64> {
+        if self.banned.sites.contains(&site) {
+            return None;
+        }
         if self.sketch.site_net[site] == Some(net) {
             return Some(0.0);
         }
@@ -197,7 +201,7 @@ impl Router<'_> {
             }
             victims.sort_unstable();
             victims.dedup();
-            Some(self.history(self.site_hist[site]) + victims.iter().map(|&w| self.rip_price(w)).sum::<f64>())
+            Some(self.history(self.site_hist[site]) + self.rip_prices(&victims)?)
         })();
         cache.via.insert(site, p);
         p

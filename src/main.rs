@@ -83,6 +83,10 @@ enum Cmd {
         /// seconds for the negotiation before remaining conflicts are accepted
         #[arg(long, default_value_t = route::RouteParams::default().time_budget)]
         time_budget: f64,
+        /// seconds for placing the open connections by backtracking after the negotiation and
+        /// in every lay round
+        #[arg(long, default_value_t = route::RouteParams::default().backtrack_budget)]
+        backtrack: f64,
         /// rip-up price of a standard wire in the first pass (mm of trace)
         #[arg(long, default_value_t = route::RouteParams::default().ripup_cost)]
         ripup_cost: f64,
@@ -141,10 +145,11 @@ const LAY_STALL: usize = 2;
 const LAY_PASSES: usize = 5;
 
 /// Embed the routed wires. No wire the band cannot lay (its corridor too narrow) or that
-/// violates a rule is output: such wires are routed again, with history where they failed,
-/// together with the connections still open, round after round while the rounds reach clean
-/// states (every wire laid, none bad) with fewer open connections; the end is the best of
-/// them. Without any clean state for `LAY_STALL` rounds, the bad wires are given up (their
+/// violates a rule is output: such wires are routed again (negotiation passes, with history
+/// where they failed), and the connections still open are placed by backtracking, round
+/// after round while the rounds reach clean
+/// states (every wire laid, none bad) with fewer open connections and a round still changes
+/// the board; the end is the best of them. Without any clean state for `LAY_STALL` rounds, the bad wires are given up (their
 /// connections stay open).
 fn lay(b: &board::Board, r: &mut route::Router) -> embed::Embedding {
     let mut best: Option<(usize, route::Router, embed::Embedding)> = None;
@@ -174,7 +179,15 @@ fn lay(b: &board::Board, r: &mut route::Router) -> embed::Embedding {
             stall = 0;
         } else {
             println!("lay round {}: {} wires bad ({}), {} connections open, routing them again", round, bad.len(), names.join(", "), open);
-            r.reroute(&bad, LAY_PASSES);
+            let revision = r.sketch.revision();
+            if !bad.is_empty() {
+                r.reroute(&bad, LAY_PASSES);
+            }
+            r.backtrack();
+            // the next round would lay this board again
+            if r.sketch.revision() == revision && best.is_some() {
+                break;
+            }
         }
     }
     let (open, kept, emb) = best.expect("the rounds end at a clean state");
@@ -291,7 +304,7 @@ fn main() -> Result<()> {
             }
             write(&out, s.finish())
         }
-        Cmd::Route { dsn, svg: svg_out, pitch, only, via_cost, plane_via_cost, out, spread: widths, max_passes, time_budget, ripup_cost, history_cost, seed, improve } => {
+        Cmd::Route { dsn, svg: svg_out, pitch, only, via_cost, plane_via_cost, out, spread: widths, max_passes, time_budget, ripup_cost, history_cost, seed, improve, backtrack } => {
             let (d, b) = load(&dsn)?;
             let t0 = Instant::now();
             let (sites, tris) = setup(&b, pitch)?;
@@ -300,13 +313,14 @@ fn main() -> Result<()> {
                 println!("layer {}: {}", b.layers[t.layer].name, t.stats());
             }
             println!("setup {:?}", t0.elapsed());
-            let params = route::RouteParams { via_cost, plane_via_cost, ripup_cost, history_cost, seed, time_budget, ..Default::default() };
+            let params = route::RouteParams { via_cost, plane_via_cost, ripup_cost, history_cost, seed, time_budget, backtrack_budget: backtrack, ..Default::default() };
             let mut r = route::Router::new(&b, tris, sites, params);
             r.build_connections(&nets(&b, only.as_deref()));
             r.sort_connections();
             println!("{} connections", r.conns.len());
             let t1 = Instant::now();
-            let failed = r.negotiate(max_passes);
+            r.negotiate(max_passes);
+            let failed = r.backtrack();
             report(&b, &r, failed, t1.elapsed());
             let t2 = Instant::now();
             let mut emb = lay(&b, &mut r);
@@ -352,6 +366,7 @@ mod regression {
         r.build_connections(&nets(&b, None));
         r.sort_connections();
         r.negotiate(MAX_PASSES);
+        r.backtrack();
         lay(&b, &mut r);
         r.improve(60.0);
         let emb = lay(&b, &mut r);
@@ -390,6 +405,22 @@ mod regression {
     fn reversed_bus() {
         let (b, open, emb) = route("testdata/bus.dsn");
         assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
+    }
+
+    /// Eight nets between two rows in reversed order after one negotiation pass: backtracking
+    /// alone places the connections it left open, and the board is clean.
+    #[test]
+    fn backtracking() {
+        let (_, b) = load(Path::new("testdata/bus.dsn")).unwrap();
+        let (sites, tris) = setup(&b, 1.0).unwrap();
+        let mut r = route::Router::new(&b, tris, sites, route::RouteParams::default());
+        r.build_connections(&nets(&b, None));
+        r.sort_connections();
+        assert!(r.negotiate(1) > 0, "one pass routes the board");
+        assert_eq!(r.backtrack(), 0);
+        let (emb, bad) = embed_checked(&b, &r, &band::Spread::default());
+        assert!(bad.is_empty(), "{} wires bad", bad.len());
+        assert_eq!(embed::unconnected(&b, &emb), 0);
     }
 
     /// Three wires past a row of pins, one level with it: each is laid as tight as a rubber

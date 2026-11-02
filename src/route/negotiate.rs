@@ -13,9 +13,9 @@ const VIA_ROUNDS: usize = 2;
 const BLAME_REACH: f64 = 0.5;
 
 impl Router<'_> {
-    /// Price of ripping up wire `wi`: the price of every wire that goes with it (`rip_up`
-    /// takes the wires attached to it, and theirs).
-    pub(super) fn rip_price(&self, wi: usize) -> f64 {
+    /// The wires that go when wire `wi` is ripped: it, the wires attached to it, and theirs
+    /// (`rip_up`).
+    fn rip_set(&self, wi: usize) -> Vec<usize> {
         let mut set = vec![wi];
         let mut i = 0;
         while i < set.len() {
@@ -26,7 +26,20 @@ impl Router<'_> {
             }
             i += 1;
         }
-        set.iter().map(|&w| self.wire_price(w)).sum()
+        set
+    }
+
+    /// Price of ripping up wire `wi`: the price of every wire that goes with it; None when one
+    /// of them is locked.
+    pub(super) fn rip_price(&self, wi: usize) -> Option<f64> {
+        let set = self.rip_set(wi);
+        let locked = |w: &usize| self.locks.all || self.wire_conn.get(w).is_some_and(|c| self.locks.conns.contains(c));
+        (!set.iter().any(locked)).then(|| set.iter().map(|&w| self.wire_price(w)).sum())
+    }
+
+    /// Price of ripping up all the given wires; None when one of them may not go.
+    pub(super) fn rip_prices(&self, wires: &[usize]) -> Option<f64> {
+        wires.iter().map(|&w| self.rip_price(w)).sum()
     }
 
     /// Price of ripping up wire `wi` alone (Freerouting's checkRipup): the pass-scaled base
@@ -43,46 +56,67 @@ impl Router<'_> {
     }
 
     /// Cheapest set of wires crossing an edge (of other nets than the insertion's; without an
-    /// insertion any but `protect`) and of other nets' vias at its ends whose removal makes
-    /// room for the insertion, with its total price. None if even all of them would not.
+    /// insertion any but `protect`) and of other nets' vias whose copper the edge's room counts
+    /// (at its ends or near it, `Sketch::vias_near`), whose removal makes room for the
+    /// insertion, with its total price: the cheapest first until it fits, then those it fits
+    /// without dropped again. None if even all of them would not.
     pub(super) fn edge_victims(&self, tl: usize, edge: usize, ins: Option<&Insert>, protect: Option<usize>) -> Option<(Vec<usize>, f64)> {
         let t = &self.tris[tl];
         let net = ins.map(|i| i.who.net);
         // candidates: (price, wires, via site freed)
         let mut cands: Vec<(f64, Vec<usize>, Option<usize>)> = Vec::new();
-        for c in &self.sketch.edges[tl][edge].crossings {
+        let crossings = &self.sketch.edges[tl][edge].crossings;
+        for c in crossings {
             if Some(self.sketch.wires[c.wire].net) != net && Some(c.wire) != protect && !cands.iter().any(|x| x.1.contains(&c.wire)) {
-                cands.push((self.rip_price(c.wire), vec![c.wire], None));
+                if let Some(price) = self.rip_price(c.wire) {
+                    cands.push((price, vec![c.wire], None));
+                }
             }
         }
-        let e = &t.edges[edge];
-        for vi in [e.a, e.b] {
-            let Some(site) = t.verts[vi].site else { continue };
+        for site in self.sketch.vias_near(t, tl, edge, crossings.len()) {
             let owners = &self.sketch.site_wires[site];
             if self.sketch.site_net[site].is_some_and(|n| Some(n) != net) && !owners.is_empty() && !owners.iter().any(|&w| Some(w) == protect) {
-                let price = owners.iter().map(|&w| self.rip_price(w)).sum();
-                cands.push((price, owners.clone(), Some(site)));
+                if let Some(price) = self.rip_prices(owners) {
+                    cands.push((price, owners.clone(), Some(site)));
+                }
             }
         }
-        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        let fits = |gone: &[usize], freed: &[usize]| self.sketch.room(self.board, t, tl, edge, ins, &Assume { gone, freed, no_vias: false }) >= 0.0;
-        let mut gone: Vec<usize> = Vec::new();
-        let mut freed: Vec<usize> = Vec::new();
-        let mut price = 0.0;
-        for (p, wires, site) in cands {
-            if fits(&gone, &freed) {
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let fits = |taken: &[bool]| {
+            let chosen = || cands.iter().zip(taken).filter(|x| *x.1).map(|x| x.0);
+            let gone: Vec<usize> = chosen().flat_map(|c| c.1.iter().copied()).collect();
+            let freed: Vec<usize> = chosen().filter_map(|c| c.2).collect();
+            self.sketch.room(self.board, t, tl, edge, ins, &Assume { gone: &gone, freed: &freed, no_vias: false }) >= 0.0
+        };
+        let mut taken = vec![false; cands.len()];
+        for i in 0..cands.len() {
+            if fits(&taken) {
                 break;
             }
-            price += p;
-            gone.extend(wires);
-            freed.extend(site);
+            taken[i] = true;
         }
-        fits(&gone, &freed).then_some((gone, price))
+        if !fits(&taken) {
+            return None;
+        }
+        for i in (0..cands.len()).rev() {
+            if taken[i] {
+                taken[i] = false;
+                if !fits(&taken) {
+                    taken[i] = true;
+                }
+            }
+        }
+        let chosen = cands.iter().zip(&taken).filter(|x| *x.1).map(|x| x.0);
+        let price = chosen.clone().map(|c| c.0).sum();
+        let mut gone: Vec<usize> = chosen.flat_map(|c| c.1.iter().copied()).collect();
+        gone.sort_unstable();
+        gone.dedup();
+        Some((gone, price))
     }
 
     /// Wires whose vias conflict with a via of `net` at `site`: another net's via there or at
     /// a site too close for vias of different nets (or for any two vias). None when such a
-    /// via has no wire to rip (it is reserved for a connection being routed).
+    /// via has no wire to rip (it is reserved for a connection being routed) or a locked one.
     pub(super) fn site_victims(&self, site: usize, net: usize) -> Option<Vec<usize>> {
         let mut out: Vec<usize> = Vec::new();
         let mut take = |s: usize| -> Option<()> {
@@ -90,6 +124,7 @@ impl Router<'_> {
             if owners.is_empty() {
                 return None;
             }
+            self.rip_prices(owners)?;
             out.extend(owners.iter().copied());
             Some(())
         };
@@ -175,14 +210,6 @@ impl Router<'_> {
     /// a pending path. Its vias stay vertices until `settle`.
     pub(super) fn rip_up(&mut self, wi: usize, pending: &mut Found) {
         let attached = self.attached(wi);
-        let steps = self.sketch.wires[wi].steps.clone();
-        for st in &steps {
-            if let Step::Cross { layer, edge } = *st {
-                self.sketch.edges[layer][edge].history += self.params.history_cost;
-            } else if let Step::Via { site, .. } = *st {
-                self.site_hist[site] += self.params.history_cost;
-            }
-        }
         for g in pending.gaps.iter_mut() {
             g.2 = gap_without(&self.sketch.edges[g.0][g.1].crossings, wi, g.2);
         }
@@ -190,7 +217,6 @@ impl Router<'_> {
         self.orphans.extend(orphans);
         if let Some(ci) = self.wire_conn.remove(&wi) {
             self.conns[ci].wire = None;
-            self.conns[ci].rips += 1;
         }
         self.rip_count += 1;
         for w in attached {
@@ -208,10 +234,12 @@ impl Router<'_> {
         }
     }
 
-    /// Route one connection, placing the new vias its path needs. Returns its wire.
-    pub(super) fn route_conn(&mut self, ci: usize) -> Option<usize> {
+    /// Route one connection, placing the new vias its path needs. Returns its wire, or where
+    /// it failed.
+    pub(super) fn route_conn(&mut self, ci: usize) -> Result<usize, Spots> {
         let (net, src, target) = (self.conns[ci].net, self.conns[ci].src, self.conns[ci].target);
         let mut reserved: Vec<usize> = Vec::new();
+        let mut unplaced = Spots::default();
         let mut branched: Vec<(usize, usize)> = Vec::new();
         let mut wire = None;
         for round in 0..VIA_ROUNDS {
@@ -222,36 +250,7 @@ impl Router<'_> {
             let sites: Vec<usize> = f.steps.iter().filter_map(|s| if let Step::Via { site, .. } = *s { Some(site) } else { None }).collect();
             let new: Vec<usize> = sites.into_iter().filter(|&s| self.sketch.site_vertex[s].contains(&usize::MAX)).collect();
             if new.is_empty() && f.nodes.is_empty() {
-                // the band decides what fits: a wire it cannot lay, that breaks a rule or that
-                // leaves a wire beside it no room (a rip-up the search did not price) goes, with
-                // history on its edges and vias there; the wires already there stay
-                let wi = self.commit(ci, &f);
-                // an improvement trial is checked as a whole once its cost is known (`improve`)
-                let bad = if self.improving { Vec::new() } else { self.bad(wi) };
-                if bad.is_empty() {
-                    wire = Some(wi);
-                } else if bad.iter().any(|x| x.0 == wi) {
-                    let steps = self.sketch.wires[wi].steps.clone();
-                    for &(_, p) in &bad {
-                        self.blame(&steps, p);
-                    }
-                    self.rip_up(wi, &mut Found::default());
-                } else {
-                    // the wires beside it are bad: those still bad without it were broken
-                    // already and go; if none is, it broke them and goes (it waits for the
-                    // next pass either way)
-                    let (pts, steps) = (self.run_points(wi), self.sketch.wires[wi].steps.clone());
-                    self.rip_up(wi, &mut Found::default());
-                    let bad_wires: HashSet<usize> = bad.iter().map(|x| x.0).collect();
-                    let broken: Vec<usize> = self.bad_near(&pts, &HashSet::default()).into_iter().map(|x| x.0).filter(|w| bad_wires.contains(w)).collect();
-                    if broken.is_empty() {
-                        for &(_, p) in &bad {
-                            self.blame(&steps, p);
-                        }
-                    } else {
-                        self.rip_all(broken, &mut Found::default());
-                    }
-                }
+                wire = Some(self.commit(ci, &f));
                 break;
             }
             if round + 1 == VIA_ROUNDS {
@@ -268,7 +267,7 @@ impl Router<'_> {
                 if self.place_via(s, net) {
                     reserved.push(s);
                 } else {
-                    self.site_hist[s] += self.params.history_cost;
+                    unplaced.sites.insert(s);
                 }
             }
             self.settle(None);
@@ -288,7 +287,56 @@ impl Router<'_> {
             }
         }
         self.settle(wire);
-        wire
+        let Some(wi) = wire.filter(|&w| self.sketch.wires[w].alive) else {
+            return Err(unplaced);
+        };
+        self.check_new(ci, wi).map_err(|mut at| {
+            at.extend(unplaced);
+            at
+        })
+    }
+
+    /// Check the new wire `wi` of connection `ci` with the band (`bad`; an improvement trial
+    /// is checked as a whole once its cost is known, `improve`) on the board as it stays (the
+    /// vias and branch nodes it did not take gone): the band decides what fits. The wires bad
+    /// beside it go (where they may, and not with it) and it is checked again: in backtracking
+    /// all of them (`Phase::rips_beside`), else those bad without it too (broken already). A
+    /// wire that stays bad itself or leaves a wire beside it no room (a rip-up the search did
+    /// not price) is taken back; it failed at the edges and vias near where it is bad.
+    fn check_new(&mut self, ci: usize, wi: usize) -> Result<usize, Spots> {
+        if self.phase == Phase::Improve {
+            return Ok(wi);
+        }
+        loop {
+            let bad = self.bad(wi);
+            if bad.is_empty() {
+                return Ok(wi);
+            }
+            let mut at = Spots::default();
+            for &(_, p) in &bad {
+                self.blamed(&self.sketch.wires[wi].steps, p, &mut at);
+            }
+            let mut beside: Vec<usize> = bad.iter().map(|x| x.0).filter(|&w| w != wi).collect();
+            beside.sort_unstable();
+            beside.dedup();
+            if !self.phase.rips_beside() {
+                if bad.iter().any(|x| x.0 == wi) {
+                    beside.clear();
+                } else {
+                    let mut without = self.clone();
+                    without.uncommit(ci, wi);
+                    let still: HashSet<usize> = without.bad_near(&self.run_points(wi), &HashSet::default()).into_iter().map(|x| x.0).collect();
+                    beside.retain(|w| still.contains(w));
+                }
+            }
+            if beside.is_empty() || self.rip_prices(&beside).is_none() || beside.iter().any(|&b| self.rip_set(b).contains(&wi)) {
+                self.uncommit(ci, wi);
+                self.settle(None);
+                return Err(at);
+            }
+            self.rip_all(beside, &mut Found::default());
+            self.settle(Some(wi));
+        }
     }
 
     /// Route the wires the embedding found in violation again: the given (wire, place) pairs
@@ -297,7 +345,9 @@ impl Router<'_> {
     pub fn reroute(&mut self, at: &[(usize, V)], passes: usize) -> usize {
         for &(wi, p) in at {
             if self.sketch.wires[wi].alive {
-                self.blame(&self.sketch.wires[wi].steps.clone(), p);
+                let mut spots = Spots::default();
+                self.blamed(&self.sketch.wires[wi].steps, p, &mut spots);
+                self.add_history(&spots);
                 self.rip_up(wi, &mut Found::default());
             }
         }
@@ -305,19 +355,33 @@ impl Router<'_> {
         self.negotiate(passes)
     }
 
-    /// History on the edges a wire crosses and the via sites it uses near a place it failed at.
-    fn blame(&mut self, steps: &[Step], p: V) {
+    /// The edges a wire crosses and the via sites it uses near a place it failed at, added to
+    /// `at`.
+    fn blamed(&self, steps: &[Step], p: V, at: &mut Spots) {
         for &st in steps {
             match st {
                 Step::Cross { layer, edge } => {
                     let t = &self.tris[layer];
                     if point_seg_dist(p, t.verts[t.edges[edge].a].p, t.verts[t.edges[edge].b].p) < BLAME_REACH {
-                        self.sketch.edges[layer][edge].history += self.params.history_cost;
+                        at.edges.insert((layer, edge));
                     }
                 }
-                Step::Via { site, .. } if self.sites.pts[site].dist(p) < BLAME_REACH => self.site_hist[site] += self.params.history_cost,
+                Step::Via { site, .. } if self.sites.pts[site].dist(p) < BLAME_REACH => {
+                    at.sites.insert(site);
+                }
                 _ => {}
             }
+        }
+    }
+
+    /// History on the edges and via sites where a route failed (the negotiation's means of
+    /// sending the next search elsewhere).
+    fn add_history(&mut self, at: &Spots) {
+        for &(layer, edge) in &at.edges {
+            self.sketch.edges[layer][edge].history += self.params.history_cost;
+        }
+        for &site in &at.sites {
+            self.site_hist[site] += self.params.history_cost;
         }
     }
 
@@ -419,10 +483,12 @@ impl Router<'_> {
                 if t0.elapsed().as_secs_f64() > self.params.time_budget {
                     break;
                 }
-                if self.route_conn(ci).is_some() {
-                    routed += 1;
-                } else {
-                    failed += 1;
+                match self.route_conn(ci) {
+                    Ok(_) => routed += 1,
+                    Err(at) => {
+                        self.add_history(&at);
+                        failed += 1;
+                    }
                 }
             }
             let incomplete = self.open_count();
@@ -450,7 +516,7 @@ impl Router<'_> {
                 }
             }
             self.pass += 1;
-            if self.pass > pass_limit || no_improve >= NEGOTIATE_STALL || t0.elapsed().as_secs_f64() > self.params.time_budget {
+            if self.pass >= pass_limit || no_improve >= NEGOTIATE_STALL || t0.elapsed().as_secs_f64() > self.params.time_budget {
                 // back to the best state, going on with the pass count and the time spent
                 if let Some((open, b)) = best.take().filter(|b| b.0 < incomplete) {
                     let (pass, rips) = (self.pass, self.rip_count);
@@ -484,6 +550,15 @@ impl Router<'_> {
         self.rng ^= self.rng << 25;
         self.rng ^= self.rng >> 27;
         (self.rng.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Take back the wire `wi` just added for connection `ci` (unlike a rip-up, the wires
+    /// attached to it stay: they were there before it).
+    fn uncommit(&mut self, ci: usize, wi: usize) {
+        let orphans = self.sketch.remove_wire(wi);
+        self.orphans.extend(orphans);
+        self.wire_conn.remove(&wi);
+        self.conns[ci].wire = None;
     }
 
     /// Add the found path as the wire of connection `ci`.
@@ -530,7 +605,20 @@ impl Near {
 
 #[cfg(test)]
 mod tests {
-    use crate::sketch::Crossing;
+    use super::super::{Phase, RouteParams, Router};
+    use crate::sketch::{Assume, Crossing, Insert};
+    use std::path::Path;
+
+    /// The reversed bus (eight nets between two rows; the last ones need vias), negotiated
+    /// for `passes` passes.
+    fn bus(b: &crate::board::Board, passes: usize) -> Router<'_> {
+        let (sites, tris) = crate::setup(b, 1.0).unwrap();
+        let mut r = Router::new(b, tris, sites, RouteParams::default());
+        r.build_connections(&crate::nets(b, None));
+        r.sort_connections();
+        r.negotiate(passes);
+        r
+    }
 
     /// A wire crossing an edge twice leaves a gap past both of its crossings two lower (the
     /// gap had moved down once: a crossing inserted beyond the edge's end, full board).
@@ -539,5 +627,52 @@ mod tests {
         let c = |wire: usize| Crossing { wire, step: 0, width: 0.2 };
         let cs = [c(1), c(2), c(1), c(3)];
         assert_eq!([0, 1, 2, 3, 4].map(|g| super::gap_without(&cs, 1, g)), [0, 0, 1, 1, 2]);
+    }
+
+    /// A pad's edge whose room vias of other nets take, though they are no ends of it, has
+    /// the vias' wires as victims (U3-51 between two vias had no way out: the victims were only
+    /// the wires on the edge and the vias at its ends).
+    #[test]
+    fn victims_at_vias_near_an_edge() {
+        let (_, b) = crate::load(Path::new("testdata/bus.dsn")).unwrap();
+        let r = bus(&b, crate::MAX_PASSES);
+        let mut seen = 0;
+        for (pi, pad) in b.pads.iter().enumerate() {
+            let Some(net) = pad.net else { continue };
+            let ins = Insert { gap: 0, who: b.who(net, [pi, crate::board::NO_PAD]), half: pad.neck.min(b.width_of(net)) / 2.0 };
+            for (tl, es) in &r.pad_edges[pi] {
+                let t = &r.tris[*tl];
+                for &e in es.iter().filter(|&&e| r.sketch.edges[*tl][e].crossings.is_empty()) {
+                    let vias: Vec<usize> = r.sketch.vias_near(t, *tl, e, 0).into_iter().filter(|&s| r.sketch.site_net[s] != Some(net) && !r.sketch.site_wires[s].is_empty()).collect();
+                    let ends = [t.edges[e].a, t.edges[e].b].map(|v| t.verts[v].site);
+                    if vias.is_empty() || vias.iter().any(|s| ends.contains(&Some(*s))) || r.sketch.room(&b, t, *tl, e, Some(&ins), &Assume::default()) >= 0.0 {
+                        continue;
+                    }
+                    let owners: Vec<usize> = vias.iter().flat_map(|&s| r.sketch.site_wires[s].iter().copied()).collect();
+                    if r.sketch.room(&b, t, *tl, e, Some(&ins), &Assume { gone: &owners, freed: &vias, no_vias: false }) < 0.0 {
+                        continue;
+                    }
+                    seen += 1;
+                    let (victims, _) = r.edge_victims(*tl, e, Some(&ins), None).expect("the vias can go");
+                    assert!(victims.iter().any(|w| owners.contains(w)), "edge {} on layer {}: victims {:?}, the vias' wires {:?}", e, tl, victims, owners);
+                }
+            }
+        }
+        assert!(seen > 0, "no pad edge blocked by vias that are not its ends");
+    }
+
+    /// A wire `route_conn` returns is good on the board as it stays: checked after the vias
+    /// and branch nodes it did not take are gone (it was checked before, and removing an
+    /// unused via changes the triangulation the band lays it in: C64_ROML, seed 2).
+    #[test]
+    fn checked_as_it_stays() {
+        let (_, b) = crate::load(Path::new("testdata/bus.dsn")).unwrap();
+        let mut r = bus(&b, 0);
+        r.phase = Phase::Backtrack;
+        for ci in 0..r.conns.len() {
+            if let Ok(wi) = r.route_conn(ci) {
+                assert!(r.bad(wi).is_empty(), "{}", r.conn_name(ci));
+            }
+        }
     }
 }

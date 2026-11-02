@@ -32,12 +32,14 @@ pub struct RouteParams {
     pub max_expansions: usize,
     /// seconds after which the negotiation stops
     pub time_budget: f64,
+    /// seconds for placing the open connections by backtracking, each time (`backtrack`)
+    pub backtrack_budget: f64,
     pub seed: u64,
 }
 
 impl Default for RouteParams {
     fn default() -> Self {
-        RouteParams { via_cost: 12.0, plane_via_cost: 2.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, seed: 1 }
+        RouteParams { via_cost: 12.0, plane_via_cost: 2.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, backtrack_budget: 120.0, seed: 1 }
     }
 }
 
@@ -53,7 +55,6 @@ pub struct Conn {
     src: usize,
     target: Target,
     wire: Option<usize>,
-    pub rips: usize,
     /// given up (the band could not lay its wire): not routed again
     given_up: bool,
     /// straight distance of the connection
@@ -83,10 +84,67 @@ pub struct Router<'a> {
     rng: u64,
     /// via sites no wire uses any more whose vertices are still to be removed
     orphans: Vec<usize>,
-    /// in the improvement passes (see `improve`): a plane fanout may end at a via other wires
-    /// use, and the search prices what the board's cost does (no congestion history: that is
-    /// the negotiation's means of spreading wires out, not a cost of the board)
-    improving: bool,
+    phase: Phase,
+    /// the connections whose wires may not be ripped (see `backtrack`)
+    locks: Locks,
+    /// the edges and via sites the connection being routed may not use (see `backtrack`)
+    banned: Spots,
+    /// the connections backtracking could not place, by the sketch revision they failed at, with
+    /// the depth it tried (it is deterministic: there they fail again, as deep or less)
+    failed: HashMap<(usize, u64), usize>,
+}
+
+/// What the router is doing, which decides what its searches price and how a new wire is
+/// checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// routing in passes (`negotiate`): the congestion history is priced
+    Negotiate,
+    /// placing the open connections (`backtrack`): a new wire may rip what it leaves no room
+    Backtrack,
+    /// improvement trials (`improve`): a new wire is not laid at once, the trial is checked as
+    /// a whole once its cost is known
+    Improve,
+}
+
+impl Phase {
+    /// Whether the searches price the congestion history: only the negotiation's means of
+    /// spreading wires out; the other phases price what the board's cost does.
+    fn prices_history(self) -> bool {
+        self == Phase::Negotiate
+    }
+
+    /// Whether a new wire rips the wires it is bad beside (`check_new`): only in backtracking,
+    /// whose tree places every connection it rips again; in the negotiation such a rip-up
+    /// would go unpriced (it churns), there only the wires broken already go.
+    fn rips_beside(self) -> bool {
+        self == Phase::Backtrack
+    }
+}
+
+/// Edges (layer, edge) and via sites: where a route failed, or what one may not use.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Spots {
+    edges: HashSet<(usize, usize)>,
+    sites: HashSet<usize>,
+}
+
+impl Spots {
+    fn extend(&mut self, other: Spots) {
+        self.edges.extend(other.edges);
+        self.sites.extend(other.sites);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.edges.is_empty() && self.sites.is_empty()
+    }
+}
+
+/// The connections whose wires may not be ripped: those locked, or all of them.
+#[derive(Debug, Clone, Default)]
+struct Locks {
+    conns: HashSet<usize>,
+    all: bool,
 }
 
 /// A path a search found.
@@ -103,6 +161,7 @@ struct Found {
     nodes: Vec<(usize, usize, usize)>,
 }
 
+mod backtrack;
 mod improve;
 mod pull;
 mod negotiate;
@@ -158,7 +217,10 @@ impl<'a> Router<'a> {
             rip_count: 0,
             rng: seed,
             orphans: Vec::new(),
-            improving: false,
+            phase: Phase::Negotiate,
+            locks: Locks::default(),
+            banned: Spots::default(),
+            failed: HashMap::default(),
         }
     }
 
@@ -203,7 +265,7 @@ impl<'a> Router<'a> {
             if !net.plane_layers.is_empty() {
                 for &pi in &net.pads {
                     if !self.board.pads[pi].through_hole {
-                        self.conns.push(Conn { net: ni, src: pi, target: Target::Plane, wire: None, rips: 0, given_up: false, straight: 0.0, len: 0.0, rand: 1.0 });
+                        self.conns.push(Conn { net: ni, src: pi, target: Target::Plane, wire: None, given_up: false, straight: 0.0, len: 0.0, rand: 1.0 });
                     }
                 }
                 continue;
@@ -238,7 +300,7 @@ impl<'a> Router<'a> {
                     continue;
                 }
                 let straight = self.board.pads[pads[i]].center.dist(self.board.pads[pads[j]].center);
-                self.conns.push(Conn { net: ni, src: pads[i], target: Target::Pad(pads[j]), wire: None, rips: 0, given_up: false, straight, len: 0.0, rand: 1.0 });
+                self.conns.push(Conn { net: ni, src: pads[i], target: Target::Pad(pads[j]), wire: None, given_up: false, straight, len: 0.0, rand: 1.0 });
             }
         }
     }

@@ -30,7 +30,7 @@ impl Router<'_> {
     /// changed are made again. Returns how many trials were kept.
     pub fn improve(&mut self, budget: f64) -> usize {
         let t0 = Instant::now();
-        self.improving = true;
+        let phase = std::mem::replace(&mut self.phase, Phase::Improve);
         let mut kept = 0;
         // what the last pass changed: None before the first
         let mut changed: Option<(Near, HashSet<usize>)> = None;
@@ -57,7 +57,7 @@ impl Router<'_> {
                 self.settle(None);
                 let todo: Vec<usize> = (0..self.conns.len()).filter(|&c| self.conns[c].wire.is_none() && before.conns[c].wire.is_some()).collect();
                 let mut new: HashSet<usize> = HashSet::default();
-                let routed = todo.iter().all(|&c| self.route_conn(c).map(|w| new.insert(w)).is_some());
+                let routed = todo.iter().all(|&c| self.route_conn(c).map(|w| new.insert(w)).is_ok());
                 if routed && self.open_count() == open && self.quality() < cost - 1e-6 && self.clean_around(&new) {
                     kept += 1;
                     improved += 1;
@@ -76,7 +76,7 @@ impl Router<'_> {
             }
             changed = Some((Near::new(self.reach(), pts.into_iter()), nets));
         }
-        self.improving = false;
+        self.phase = phase;
         kept
     }
 
@@ -107,7 +107,7 @@ impl Router<'_> {
 
     /// Whether a trial's new wires leave the board clean around them: every wire near them is
     /// laid and breaks no rule there.
-    fn clean_around(&self, new: &HashSet<usize>) -> bool {
+    pub(super) fn clean_around(&self, new: &HashSet<usize>) -> bool {
         self.bad_around(new).is_empty()
     }
 }

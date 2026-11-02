@@ -19,7 +19,16 @@ use crate::tri::{covering, LayerTri};
 use rstar::AABB;
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cache::Cache;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// The revisions handed out so far, to all sketches.
+static REVISIONS: AtomicU64 = AtomicU64::new(0);
+
+/// A revision no other sketch state has had.
+fn fresh_revision() -> u64 {
+    REVISIONS.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
@@ -169,6 +178,9 @@ pub struct Sketch {
     /// whether a wire passes an edge past the fixed copper alone: (layer, edge, wire as the
     /// copper near the edge sees it, half)
     passes: Cache<FxHashMap<(usize, usize, Who, u64), bool>>,
+    /// this state's revision: a fresh one on every change of the wires, vias, branch nodes or
+    /// sites, so two states with one revision are the same (a clone keeps it)
+    revision: u64,
 }
 
 type RoomKey = (usize, usize, usize, Option<Who>, u64);
@@ -193,7 +205,13 @@ impl Sketch {
             site_changed: vec![0; site_pts.len()],
             changes: 0,
             passes: Cache::new(FxHashMap::default()),
+            revision: fresh_revision(),
         }
+    }
+
+    /// The revision of this state (see `revision`).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The copper vertices of a layer within a box: samples of the obstacles and the outline,
@@ -331,8 +349,24 @@ impl Sketch {
 
     /// A site's via or branch node came, went or changed.
     fn site_change(&mut self, site: usize) {
+        self.revision = fresh_revision();
         self.changes += 1;
         self.site_changed[site] = self.changes;
+    }
+
+    /// The sites of the vias and branch nodes placed whose copper `room` may count on an edge
+    /// with `depth` wires nesting inside one another.
+    pub fn vias_near(&self, t: &LayerTri, layer: usize, edge: usize, depth: usize) -> Vec<usize> {
+        let r = self.space.reach(depth);
+        let (pa, pb) = (t.verts[t.edges[edge].a].p, t.verts[t.edges[edge].b].p);
+        self.site_tree
+            .locate_in_envelope(self.near_edge(t, edge, r))
+            .map(|g| g.data)
+            .filter(|&s| {
+                let v = self.site_vertex[s][layer];
+                v != usize::MAX && self.site_net[s].is_some() && point_seg_dist(t.verts[v].p, pa, pb) < r
+            })
+            .collect()
     }
 
     fn room_uncached(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, ins: Option<&Insert>, assume: &Assume) -> f64 {
@@ -360,16 +394,7 @@ impl Sketch {
         // how many wires nest inside one another at most
         let depth = spacing.len();
         // the vias near the edge
-        let mut vias: Vec<usize> = Vec::new();
-        if !assume.no_vias {
-            let r = self.space.reach(depth);
-            for g in self.site_tree.locate_in_envelope(self.near_edge(t, edge, r)) {
-                let v = self.site_vertex[g.data][layer];
-                if v != usize::MAX && self.site_net[g.data].is_some() && !assume.freed.contains(&g.data) && point_seg_dist(t.verts[v].p, pa, pb) < r {
-                    vias.push(v);
-                }
-            }
-        }
+        let vias: Vec<usize> = if assume.no_vias { Vec::new() } else { self.vias_near(t, layer, edge, depth).into_iter().filter(|s| !assume.freed.contains(s)).map(|s| self.site_vertex[s][layer]).collect() };
         // the copper of either end every wire keeps its distance from: (end, vertex, wire,
         // along the edge from that end, off its line, radius)
         let mut near: Vec<(usize, usize, usize, f64, f64, f64)> = Vec::new();
@@ -450,6 +475,7 @@ impl Sketch {
     /// order. Its vias take their sites.
     pub fn add_wire(&mut self, w: Wire, gaps: &[(usize, usize, usize, f64)]) -> usize {
         let wi = self.wires.len();
+        self.revision = fresh_revision();
         let steps = w.steps.clone();
         let net = w.net;
         self.wires.push(w);
@@ -488,6 +514,7 @@ impl Sketch {
     /// vertices are to be removed).
     pub fn remove_wire(&mut self, wi: usize) -> Vec<usize> {
         let steps = std::mem::take(&mut self.wires[wi].steps);
+        self.revision = fresh_revision();
         self.wires[wi].alive = false;
         let mut orphans = Vec::new();
         for st in &steps {
@@ -891,6 +918,7 @@ impl Sketch {
     /// A site (a branch node's) moved from `from` to `to`; its vertex is one of the given edges'
     /// ends on `layer`.
     pub fn moved_site(&mut self, site: usize, from: V, to: V, layer: usize, edges: &[usize]) {
+        self.revision = fresh_revision();
         self.site_tree.remove(&rstar::primitives::GeomWithData::new([from.x, from.y], site));
         self.site_tree.insert(rstar::primitives::GeomWithData::new([to.x, to.y], site));
         // (rooms near where it was do not see it go: all are computed again)
@@ -903,6 +931,7 @@ impl Sketch {
 
     /// A new site at p (for a branch node), on `layers` layers.
     pub fn add_site(&mut self, p: V, layers: usize) {
+        self.revision = fresh_revision();
         let site = self.site_net.len();
         self.site_net.push(None);
         self.site_node.push(None);

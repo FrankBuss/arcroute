@@ -20,7 +20,8 @@ Useful options of `route`: `--improve SECONDS` (improvement passes after routing
 room, default 2; 0 = none), `--via-cost` (mm of trace a via is worth, default 12),
 `--plane-via-cost` (the same for a via of a plane net, default 2: a plane pad's fanout stays
 short and shares a via only with pads close by), `--time-budget` and
-`--max-passes` (of the negotiation), `--ripup-cost`, `--history-cost`, `--seed`, `--pitch` (via
+`--max-passes` (of the negotiation), `--backtrack SECONDS` (placing the connections the
+negotiation left open, default 120), `--ripup-cost`, `--history-cost`, `--seed`, `--pitch` (via
 lattice), `--only TEXT` (route only nets whose name contains TEXT).
 
 ## Design rules
@@ -93,19 +94,40 @@ rounding. The verification checks the result against the rules without that marg
    or a wire of its net it tees into, as a manual layout joins a pad to the trace beside it.
    Negotiated congestion as in Freerouting: a path may use an edge
    without room or an occupied site at the price of the wires it has to rip up (with the wires
-   attached to them, which go too), which grows with the pass; ripped connections are routed in
+   attached to them, which go too; on an edge the wires crossing it and the vias whose copper
+   takes its room, the cheapest first, and then those it fits without dropped again), which
+   grows with the pass; ripped connections are routed in
    the next pass. The negotiation keeps the state with the fewest open connections and ends
-   when 8 passes reach none better (or at its time budget), going back to that state. An edge the fixed copper alone leaves too short
+   when 8 passes reach none better (or at its time budget), going back to that state. History
+   goes only where a route failed or a path took its room from other wires, not on the whole
+   path of a wire ripped there (that sent the wire elsewhere where it was not contested, and it
+   came back to fight for the same place). An edge the fixed copper alone leaves too short
    is never used. A path is simple: it passes through every triangle and uses every via site
    only once (else it could cross itself or wind around a vertex). A net is a tree: its branch
    points are vertices of the triangulation like vias (on one layer, no drill). A path may start
    or end at a vertex of the tree already routed (a via or branch node), or at a new branch node
    on one of its wires: a new site between two of its crossings, which splits the wire there. A new
    wire is kept only if the band can lay it and every wire near it, as the whole board will be
-   laid, and nothing near it is bad then. A wire that does not fit, or leaves a wire beside it
-   no room (a rip-up the search did not price), gets history on its edges and vias there and
-   waits for the next pass; wires beside it that are bad without it too were broken already and
-   are ripped. Wires
+   laid (checked once the vias and branch nodes the search placed but the wire did not take
+   are gone again), and nothing near it is bad then. A wire that does not fit, or leaves a wire beside it
+   no room (a rip-up the search did not price), fails at its edges and vias there (in the
+   negotiation they get history, and it waits for the next pass); wires beside it that are bad
+   without it too were broken already: they are ripped, and it is checked again (while
+   backtracking, every wire bad beside it is ripped: the tree places it again).
+   **Backtracking** (`backtrack.rs`, rip-up and reroute with locking) places the connections
+   the negotiation left open, without history or random factors: a connection is routed,
+   ripping what its path needs, and locked; every connection it ripped is placed again the same
+   way one level deeper (the last level may rip nothing), where the locked ones are out
+   of reach, so no connection rips one that ripped it (the negotiation's ping-pong of two wires
+   taking a place from each other pass after pass). A ripped connection that cannot be placed
+   again is locked for the one that ripped it, and the edges and vias where its route failed
+   are banned; it then searches its next path (three at most). A connection is kept only where
+   everything it ripped is placed again and the board is clean around the new wires; anything
+   else is put back, so the board never gets worse. The trees grow one level at a time
+   (iterative deepening, up to six): most connections fit with a shallow tree, and a deep one
+   costs many times more. A connection that failed on a board (`Sketch::revision`, fresh on
+   every change) is not tried there again, and a lay round that changes nothing ends the
+   rounds. Wires
    leaving one pad keep at least a right angle apart (`board::side_by_side`: through different
    sides of a rectangular pad), otherwise the connection branches off the tree away from the
    pad, whichever is shorter as a rubber band; no path runs through a pad. Wires of one net do not overlap
@@ -146,8 +168,9 @@ rounding. The verification checks the result against the rules without that marg
    sub-chords plus their bulge) and for pads two wires leave side by side (less than a right angle apart,
    `board::side_by_side`, the rule the router keeps).
 10. **Laying** (`main.rs::lay`): no wire the band cannot lay or that breaks a rule is output; it
-   is routed again with history where it failed, with the connections still open, round after
-   round while the rounds reach clean states with fewer open connections (two rounds without a
+   is routed again with history where it failed (negotiation passes), and the connections still
+   open are placed by backtracking, round after round while the rounds reach clean states with
+   fewer open connections and still change the board (two rounds without a
    better one end it); the result is the best of them. A wire still bad after two rounds without
    any clean state is given up (its connection stays open). Then every branch node moves towards the Steiner point of its wires (the Fermat
    point of where they leave it, as far as the triangles around it allow and outside the neck
@@ -181,5 +204,5 @@ Dai, Dayan, Staepelaere: *Topological routing in SURF: generating a rubber-band 
 Staepelaere: *Geometric transformations for a rubber-band sketch* (UCSC-CRL-92-39); Dayan: *Rubberband
 based topological router* (PhD thesis, UCSC 1997, the basis of TopoR and gEDA's toporouter);
 Leiserson, Maley: *Algorithms for routing and testing routability of planar VLSI layouts* (STOC 1985);
-McMurchie, Ebeling: *PathFinder* (negotiated congestion); Freerouting (rip-up passes, last-mile
-rip-up, clearance matrix); KiCad (how its DRC resolves rules and measures distances).
+McMurchie, Ebeling: *PathFinder* (negotiated congestion); Dees, Karger: *Automated rip-up and
+reroute techniques* (DAC 1982); Freerouting (rip-up passes, last-mile rip-up, clearance matrix); KiCad (how its DRC resolves rules and measures distances).
