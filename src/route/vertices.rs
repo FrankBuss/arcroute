@@ -4,6 +4,8 @@ use super::*;
 
 /// How far a branch node that moves keeps from the far sides of the triangles around it (mm).
 const NODE_CLEAR: f64 = 0.01;
+/// Bisection steps of how far a branch node moves.
+const MOVE_BISECTIONS: usize = 12;
 
 impl Router<'_> {
     /// Place a new branch node on wire `w` between its steps `i` and `i + 1` on `layer`: a new
@@ -35,10 +37,11 @@ impl Router<'_> {
     }
 
     /// Move the branch node at `site` towards p, as far as the triangles around it stay
-    /// triangles clear of it (1, 1/2, 1/4 or 1/8 of the way). Returns where it was, or None
-    /// where it does not move.
+    /// triangles clear of it and it stays a junction (`junction_ok`). Returns where it was, or
+    /// None where it does not move.
     pub fn move_node(&mut self, site: usize, p: V) -> Option<V> {
         let layer = (0..self.tris.len()).find(|&l| self.sketch.site_vertex[site][l] != usize::MAX)?;
+        let net = self.sketch.wires[*self.sketch.site_wires[site].first()?].net;
         let t = &self.tris[layer];
         let v = self.sketch.site_vertex[site][layer];
         let from = t.verts[v].p;
@@ -51,21 +54,43 @@ impl Router<'_> {
                 let k = vs.iter().position(|&x| x == v).unwrap_or(0);
                 let (a, b) = (t.verts[vs[(k + 1) % 3]].p, t.verts[vs[(k + 2) % 3]].p);
                 orient(q, a, b) > 0.0 && point_seg_dist(q, a, b) > NODE_CLEAR
-            })
+            }) && self.junction_ok(net, q)
         };
-        let to = [1.0, 0.5, 0.25, 0.125].iter().map(|&f| from.lerp(p, f)).find(|&q| fits(q))?;
+        // the farthest point of the way that fits (it fits at the start)
+        let mut lo = if fits(p) { 1.0 } else { 0.0 };
+        let mut hi = 1.0;
+        for _ in 0..MOVE_BISECTIONS {
+            if lo == 1.0 {
+                break;
+            }
+            let mid = (lo + hi) / 2.0;
+            if fits(from.lerp(p, mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let to = from.lerp(p, lo);
         if to.dist(from) < 1e-6 {
             return None;
         }
-        let edges: Vec<usize> = t.vert_edges[v].clone();
+        self.set_node(site, to);
+        Some(from)
+    }
+
+    /// Put the branch node at `site` at p (where it was, or a place `move_node` found).
+    pub fn set_node(&mut self, site: usize, p: V) {
+        let Some(layer) = (0..self.tris.len()).find(|&l| self.sketch.site_vertex[site][l] != usize::MAX) else { return };
+        let v = self.sketch.site_vertex[site][layer];
         let t = &mut self.tris[layer];
-        t.verts[v].p = to;
+        let from = t.verts[v].p;
+        let edges: Vec<usize> = t.vert_edges[v].clone();
+        t.verts[v].p = p;
         for &e in &edges {
             t.edges[e].len = t.verts[t.edges[e].a].p.dist(t.verts[t.edges[e].b].p);
         }
-        self.sites.pts[site] = to;
-        self.sketch.moved_site(site, from, to, layer, &edges);
-        Some(from)
+        self.sites.pts[site] = p;
+        self.sketch.moved_site(site, from, p, layer, &edges);
     }
 
     /// A new site at p, inside triangle `ti` of `layer` (a place for a branch node there; no

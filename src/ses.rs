@@ -52,6 +52,24 @@ fn simplify(pts: &[V], tol: f64) -> Vec<V> {
     left
 }
 
+/// An arc around c of radius r through the points `pts` (in order) as a polygon outside it,
+/// tangent to it at its ends and between, within `TOL` of it: it keeps from the copper the arc
+/// bends around at least the arc's distance.
+fn tangent_polygon(c: V, r: f64, pts: &[V]) -> Vec<V> {
+    let sweep: f64 = pts.windows(2).map(|w| (w[0] - c).cross(w[1] - c).atan2((w[0] - c).dot(w[1] - c))).sum();
+    // a side tangent at its middle strays r (1 / cos(half) - 1) from the arc at its ends
+    let k = (sweep.abs() / (2.0 * (r / (r + TOL)).acos())).ceil().max(1.0);
+    let half = sweep / (2.0 * k);
+    let a0 = (pts[0] - c).y.atan2((pts[0] - c).x);
+    let mut out = vec![pts[0]];
+    out.extend((0..k as usize).map(|j| {
+        let t = a0 + (2 * j + 1) as f64 * half;
+        c + V { x: t.cos(), y: t.sin() } * (r / half.cos())
+    }));
+    out.push(pts[pts.len() - 1]);
+    out
+}
+
 /// How far an arc around c through the points `pts` (in order) strays from its chord.
 fn sagitta(c: V, pts: &[V]) -> f64 {
     let sweep: f64 = pts.windows(2).map(|w| (w[0] - c).cross(w[1] - c).atan2((w[0] - c).dot(w[1] - c)).abs()).sum();
@@ -90,11 +108,14 @@ pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding) -> String {
     let _ = writeln!(s, "      (host_cad arcroute)");
     let _ = writeln!(s, "      (host_version 0.1)");
     let _ = writeln!(s, "    )");
+    // the fixed wiring (wires and vias the router kept) goes out as it came in
+    let fixed_wires: Vec<&crate::dsn::Wire> = d.wires.iter().filter(|w| w.kind != crate::dsn::WireKind::Route).collect();
+    let fixed_vias: Vec<&crate::dsn::Via> = d.vias.iter().filter(|v| v.kind != crate::dsn::WireKind::Route).collect();
     // via padstacks used
     let mut used: Vec<&str> = Vec::new();
-    for c in &b.classes {
-        if !used.contains(&c.via.padstack.as_str()) {
-            used.push(&c.via.padstack);
+    for name in b.classes.iter().map(|c| c.via.padstack.as_str()).chain(fixed_vias.iter().map(|v| v.padstack.as_str())) {
+        if !used.contains(&name) {
+            used.push(name);
         }
     }
     let _ = writeln!(s, "    (library_out");
@@ -126,11 +147,22 @@ pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding) -> String {
     let _ = writeln!(s, "    )");
     let _ = writeln!(s, "    (network_out");
     for (ni, net) in b.nets.iter().enumerate() {
-        let wires: Vec<&crate::embed::WireGeom> = emb.wires.iter().filter(|w| w.net == ni && (!w.pieces.is_empty() || !w.vias.is_empty())).collect();
-        if wires.is_empty() {
+        let wires: Vec<&crate::embed::WireGeom> = emb.wires.iter().filter(|w| w.who.net == ni && (!w.pieces.is_empty() || !w.vias.is_empty())).collect();
+        let (fw, fv): (Vec<_>, Vec<_>) = (fixed_wires.iter().filter(|w| w.net == net.name).collect(), fixed_vias.iter().filter(|v| v.net == net.name).collect());
+        if wires.is_empty() && fw.is_empty() && fv.is_empty() {
             continue;
         }
         let _ = writeln!(s, "      (net {}", q(&net.name));
+        for w in fw {
+            let mut line = format!("        (wire (path {} {}", q(&w.layer), u(w.width));
+            for p in &w.pts {
+                let _ = write!(line, " {} {}", u(p.x), u(p.y));
+            }
+            let _ = writeln!(s, "{}))", line);
+        }
+        for v in fv {
+            let _ = writeln!(s, "        (via {} {} {})", q(&v.padstack), u(v.at.x), u(v.at.y));
+        }
         let via_name = &b.classes[net.class].via.padstack;
         let mut via_seen: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
         for w in wires {
@@ -140,6 +172,8 @@ pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding) -> String {
                 // an arc within the tolerance of its chord is straight (a qarc that short
                 // has no well-defined centre at the output resolution)
                 let mut arcs: Vec<_> = pc.arcs.iter().copied().filter(|a| a.lo < a.hi && a.hi < pc.pts.len() && sagitta(a.c, &pc.pts[a.lo..=a.hi]) > TOL).collect();
+                // KiCad connects no arc ending in a pad (a segment there it does)
+                let in_pad = |x: V| b.nets[w.who.net].pads.iter().any(|&p| b.pads[p].shapes.iter().any(|(l, poly)| *l == pc.layer && poly.contains(x)));
                 arcs.sort_by_key(|a| a.lo);
                 let mut i = 0usize;
                 let emit_path = |s: &mut String, pts: &[V]| {
@@ -174,7 +208,9 @@ pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding) -> String {
                             hi += 1;
                         }
                         let (p0, p1) = (pc.pts[lo], pc.pts[hi]);
-                        if (u(p0.x), u(p0.y)) != (u(p1.x), u(p1.y)) {
+                        if in_pad(p0) || in_pad(p1) {
+                            emit_path(&mut s, &tangent_polygon(a.c, a.r, &pc.pts[lo..=hi]));
+                        } else if (u(p0.x), u(p0.y)) != (u(p1.x), u(p1.y)) {
                             let _ = writeln!(s, "        (wire (qarc {} {} {} {} {} {} {} {}))", q(lname), u(pc.width), u(p0.x), u(p0.y), u(p1.x), u(p1.y), u(a.c.x), u(a.c.y));
                         }
                         lo = hi;

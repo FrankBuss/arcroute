@@ -13,7 +13,7 @@
 //! per edge and wire (its net and width); the vias are added to that when the room is asked
 //! for (see `Sketch::room`).
 
-use crate::board::Board;
+use crate::board::{Board, Who};
 use crate::rules::Obj;
 use crate::geom::{point_seg_dist, seg_seg_dist, Poly, V};
 use crate::tri::{covering, LayerTri};
@@ -59,17 +59,27 @@ pub struct Surround {
     pub blocked: bool,
 }
 
-/// A wire as the copper sees it: its net and half its width.
+/// A wire as the copper sees it: what it may touch and half its width.
 #[derive(Debug, Clone, Copy)]
 pub struct WireKind {
-    pub net: usize,
+    pub who: Who,
     pub half: f64,
 }
 
-/// (layer, edge, net, half width, nesting depth)
-type AroundKey = (usize, usize, usize, u64, usize);
+/// (layer, the edge's end vertices and their places, the wire as the copper near the edge sees
+/// it, half width, nesting depth)
+type AroundKey = (usize, [usize; 2], [u64; 4], Who, u64, usize);
 
-#[derive(Clone)]
+/// A point as a key: its coordinates' bits.
+pub fn point_key(p: V) -> [u64; 2] {
+    [p.x.to_bits(), p.y.to_bits()]
+}
+
+/// An edge as a key: its ends' coordinates' bits.
+pub fn edge_key(a: V, b: V) -> [u64; 4] {
+    [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()]
+}
+
 pub struct Space {
     /// per layer: the samples of the obstacles and the outline
     samples: Vec<PointTree>,
@@ -79,9 +89,10 @@ pub struct Space {
     /// every other wire nested between them
     reach: f64,
     nest: f64,
-    /// distances between lumps of copper, filled on demand
-    gaps: Cache<FxHashMap<(Lump, Lump), f64>>,
-    /// the surround of every edge for a wire and nesting depth, filled on demand
+    /// distances between obstacles, and from obstacles to points, filled on demand
+    gaps: Cache<FxHashMap<(usize, usize), f64>>,
+    point_gaps: Cache<FxHashMap<(usize, [u64; 2]), f64>>,
+    /// the surround of an edge for a wire and nesting depth, filled on demand
     around: Cache<FxHashMap<AroundKey, Arc<Surround>>>,
 }
 
@@ -96,13 +107,9 @@ impl Space {
             reach,
             nest,
             gaps: Cache::new(FxHashMap::default()),
+            point_gaps: Cache::new(FxHashMap::default()),
             around: Cache::new(FxHashMap::default()),
         }
-    }
-
-    /// Forget what was worked out for the given edges of a layer (a vertex of them moved).
-    pub fn forget(&self, layer: usize, edges: &[usize]) {
-        self.around.lock().retain(|k, _| k.0 != layer || !edges.contains(&k.1));
     }
 
     /// The samples of the obstacles and the outline of a layer within a box.
@@ -127,19 +134,22 @@ impl Space {
         };
         match (x, y) {
             (Lump::Point(u), Lump::Point(w)) => t.verts[u].p.dist(t.verts[w].p),
-            (Lump::Obstacle(o), Lump::Point(w)) | (Lump::Point(w), Lump::Obstacle(o)) => *self.gaps.lock().entry((x.min(y), x.max(y))).or_insert_with(|| self.hulls[o].dist(t.verts[w].p)),
-            (Lump::Obstacle(o1), Lump::Obstacle(o2)) => *self.gaps.lock().entry((x.min(y), x.max(y))).or_insert_with(|| hull_gap(o1, o2)),
+            (Lump::Obstacle(o), Lump::Point(w)) | (Lump::Point(w), Lump::Obstacle(o)) => {
+                let p = t.verts[w].p;
+                *self.point_gaps.lock().entry((o, point_key(p))).or_insert_with(|| self.hulls[o].dist(p))
+            }
+            (Lump::Obstacle(o1), Lump::Obstacle(o2)) => *self.gaps.lock().entry((o1.min(o2), o1.max(o2))).or_insert_with(|| hull_gap(o1, o2)),
         }
     }
 
-    /// The lump a fixed copper vertex belongs to for a wire of `net`, with the wire's margin
-    /// from it: an obstacle is one lump only where the wire may not cross it (it is not its
-    /// own copper). A vertex without copper (a free via site) keeps nothing.
-    fn lump_of(b: &Board, t: &LayerTri, v: usize, net: usize, half: f64) -> (Lump, f64) {
+    /// The lump a fixed copper vertex belongs to for a wire, with the wire's margin from it:
+    /// an obstacle is one lump only where the wire may not cross it (it may not touch it). A
+    /// vertex without copper (a free via site) keeps nothing.
+    fn lump_of(b: &Board, t: &LayerTri, v: usize, who: Who, half: f64) -> (Lump, f64) {
         match (t.verts[v].site, t.verts[v].owner) {
             (Some(_), _) => (Lump::Point(v), 0.0),
-            (None, None) => (Lump::Point(v), b.wire_edge_margin(net, half)),
-            (None, Some(oi)) => match b.wire_margin(net, half, oi) {
+            (None, None) => (Lump::Point(v), b.wire_edge_margin(who.net, half)),
+            (None, Some(oi)) => match b.wire_margin(who, half, oi) {
                 Some(m) => (Lump::Obstacle(oi), m),
                 None => (Lump::Point(v), 0.0),
             },
@@ -148,11 +158,15 @@ impl Space {
 
     /// The fixed copper near an edge for a wire, within the reach of `depth` nested wires.
     pub fn surround(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, wire: WireKind, depth: usize) -> Arc<Surround> {
-        let key = (layer, edge, wire.net, wire.half.to_bits(), depth);
+        let r = self.reach(depth);
+        let e = &t.edges[edge];
+        let (pa, pb) = (t.verts[e.a].p, t.verts[e.b].p);
+        let who = b.who_within(wire.who, V { x: pa.x.min(pb.x) - r, y: pa.y.min(pb.y) - r }, V { x: pa.x.max(pb.x) + r, y: pa.y.max(pb.y) + r });
+        let key = (layer, [e.a, e.b], edge_key(pa, pb), who, wire.half.to_bits(), depth);
         if let Some(s) = self.around.lock().get(&key) {
             return s.clone();
         }
-        let s = Arc::new(self.build(b, t, layer, edge, wire, self.reach(depth)));
+        let s = Arc::new(self.build(b, t, layer, edge, WireKind { who, half: wire.half }, r));
         self.around.lock().insert(key, s.clone());
         s
     }
@@ -168,7 +182,7 @@ impl Space {
         let mut lumps: Vec<(Lump, f64)> = Vec::new();
         let mut of: Vec<Vec<usize>> = Vec::new();
         for (k, &v) in vs.iter().enumerate() {
-            let (l, m) = Self::lump_of(b, t, v, wire.net, wire.half);
+            let (l, m) = Self::lump_of(b, t, v, wire.who, wire.half);
             // copper the wire keeps no distance from is no cut: only the edge's ends matter of
             // it (the zones of what it lies in overlap anyway)
             if m <= 0.0 && k >= 2 {

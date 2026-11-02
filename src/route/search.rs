@@ -1,6 +1,7 @@
 //! The A* search for one connection over gaps, via sites and branch points.
 
 use super::*;
+use pull::{Band, Portals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Node {
@@ -14,12 +15,21 @@ enum Node {
     Branch { layer: usize, wire: usize, step: usize },
 }
 
-/// A* open set: (estimated total, cost so far, node)
-type Heap = BinaryHeap<Reverse<(OrderedFloat<f64>, OrderedFloat<f64>, Node)>>;
+/// How a move passes on: across a portal (left and right as seen moving on) or to a point.
+#[derive(Clone, Copy)]
+enum Pass {
+    Portal(V, V),
+    Point(V),
+}
+
+/// A* open set: (estimated total, cost so far, node, its state)
+type Heap = BinaryHeap<Reverse<(OrderedFloat<f64>, OrderedFloat<f64>, Node, u32)>>;
 
 /// What a search knows about its connection.
 struct SearchCtx<'b> {
     net: usize,
+    /// the wire as copper sees it (ending at the source and target pads)
+    who: Who,
     width: f64,
     to_plane: bool,
     /// whether free via sites may be used (else only the vias placed already)
@@ -50,25 +60,50 @@ struct SearchCache {
 }
 
 impl Router<'_> {
-    fn gap_point(&self, tl: usize, edge: usize, gap: usize, net: usize, half: f64) -> V {
+    fn gap_point(&self, tl: usize, edge: usize, gap: usize, who: Who, half: f64) -> V {
         let t = &self.tris[tl];
         let e = &t.edges[edge];
         let (a, b) = (t.verts[e.a].p, t.verts[e.b].p);
         let n = self.sketch.edges[tl][edge].crossings.len();
         let none = Assume::default();
-        let ma = self.sketch.vertex_margin(self.board, t, e.a, net, half, &none).clamp(0.0, e.len / 2.0);
-        let mb = self.sketch.vertex_margin(self.board, t, e.b, net, half, &none).clamp(0.0, e.len / 2.0);
+        let ma = self.sketch.vertex_margin(self.board, t, e.a, who, half, &none).clamp(0.0, e.len / 2.0);
+        let mb = self.sketch.vertex_margin(self.board, t, e.b, who, half, &none).clamp(0.0, e.len / 2.0);
         let span = (e.len - ma - mb).max(0.0);
         let s = ma + span * (gap as f64 + 0.5) / (n as f64 + 1.0);
         a + (b - a) * (s / e.len)
     }
 
-    fn node_point(&self, n: Node, net: usize, half: f64) -> V {
+    /// The part of `edge` a wire (half width `half`) crosses it in at gap `gap`: beside
+    /// the copper at its ends and the wires there with their spacing, as (left, right) seen
+    /// moving into triangle `into`.
+    #[allow(clippy::too_many_arguments)]
+    fn portal(&self, tl: usize, edge: usize, gap: usize, into: usize, who: Who, half: f64) -> (V, V) {
+        let t = &self.tris[tl];
+        let e = &t.edges[edge];
+        let (a, b) = (t.verts[e.a].p, t.verts[e.b].p);
+        let none = Assume::default();
+        let crossings = &self.sketch.edges[tl][edge].crossings;
+        let room = |c: &crate::sketch::Crossing| c.width + self.board.wire_spacing(self.sketch.wires[c.wire].net, 0.0, who.net, 0.0);
+        let lo = self.sketch.vertex_margin(self.board, t, e.a, who, half, &none) + crossings[..gap].iter().map(room).sum::<f64>();
+        let hi = e.len - self.sketch.vertex_margin(self.board, t, e.b, who, half, &none) - crossings[gap..].iter().map(room).sum::<f64>();
+        // no room: the middle (the edge's penalty prices what it takes)
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { ((lo + hi) / 2.0, (lo + hi) / 2.0) };
+        let at = |s: f64| a + (b - a) * (s.clamp(0.0, e.len) / e.len);
+        let c = t.tris[into].verts.into_iter().find(|&x| x != e.a && x != e.b).expect("a triangle has a third vertex");
+        if orient(a, b, t.verts[c].p) > 0.0 { (at(lo), at(hi)) } else { (at(hi), at(lo)) }
+    }
+
+    fn node_point(&self, n: Node, who: Who, half: f64) -> V {
         match n {
-            Node::Gap { layer, edge, gap, .. } => self.gap_point(layer, edge, gap, net, half),
+            Node::Gap { layer, edge, gap, .. } => self.gap_point(layer, edge, gap, who, half),
             Node::Site { site, .. } => self.sites.pts[site],
             Node::Branch { layer, wire, step } => self.branch_point(layer, wire, step),
         }
+    }
+
+    /// The congestion history `h` as the search prices it: none in the improvement passes.
+    fn history(&self, h: f64) -> f64 {
+        if self.improving { 0.0 } else { h }
     }
 
     /// Cost of crossing an edge at a gap: history plus the price of the wires to rip when it
@@ -77,12 +112,18 @@ impl Router<'_> {
         *cache.edge.entry((tl, edge, ins.gap, ins.half.to_bits())).or_insert_with(|| self.edge_penalty_uncached(tl, edge, ins))
     }
 
+    /// The wire crossing at a gap node: its gap, who and half width (necked at the point).
+    fn gap_insert(&self, ctx: &SearchCtx, tl: usize, edge: usize, gap: usize) -> Insert {
+        let half = ctx.width_at(self.gap_point(tl, edge, gap, ctx.who, ctx.width / 2.0)) / 2.0;
+        Insert { gap, who: ctx.who, half }
+    }
+
     fn edge_penalty_uncached(&self, tl: usize, edge: usize, ins: &Insert) -> Option<f64> {
         let t = &self.tris[tl];
-        if !self.sketch.passable(self.board, t, tl, edge, ins.net, ins.half) {
+        if !self.sketch.passable(self.board, t, tl, edge, ins.who, ins.half) {
             return None;
         }
-        let hist = self.sketch.edges[tl][edge].history;
+        let hist = self.history(self.sketch.edges[tl][edge].history);
         if self.sketch.room(self.board, t, tl, edge, Some(ins), &Assume::default()) >= 0.0 {
             return Some(hist);
         }
@@ -123,7 +164,7 @@ impl Router<'_> {
             }
             victims.sort_unstable();
             victims.dedup();
-            Some(self.site_hist[site] + victims.iter().map(|&w| self.rip_price(w)).sum::<f64>())
+            Some(self.history(self.site_hist[site]) + victims.iter().map(|&w| self.rip_price(w)).sum::<f64>())
         })();
         cache.via.insert(site, p);
         p
@@ -141,9 +182,9 @@ impl Router<'_> {
     }
 
     /// The moves from gaps of triangle `ti` in region set `regions` to the gaps of its edges
-    /// other than `skip` (an edge slot): (node, step cost, point).
+    /// other than `skip` (an edge slot): (node, penalty, how it passes).
     #[allow(clippy::too_many_arguments)]
-    fn gap_moves(&self, ctx: &SearchCtx, tl: usize, ti: usize, here: V, regions: &[usize], skip: Option<usize>, cache: &mut SearchCache, out: &mut Vec<(Node, f64, V)>) {
+    fn gap_moves(&self, ctx: &SearchCtx, tl: usize, ti: usize, regions: &[usize], skip: Option<usize>, cache: &mut SearchCache, out: &mut Vec<(Node, f64, Pass)>) {
         let t = &self.tris[tl];
         let loc = self.sketch.local(t, tl, ti);
         let tri = &t.tris[ti];
@@ -154,22 +195,22 @@ impl Router<'_> {
             }
             let e2 = tri.edges[k];
             let Some(into) = t.across(e2, ti).filter(|_| self.enterable(ctx, tl, e2, t.across(e2, ti))) else { continue };
-            let p = self.gap_point(tl, e2, g, ctx.net, ctx.width / 2.0);
-            let ins = Insert { gap: g, net: ctx.net, half: ctx.width_at(p) / 2.0 };
+            let ins = self.gap_insert(ctx, tl, e2, g);
             let Some(pen) = self.edge_penalty(tl, e2, &ins, cache) else { continue };
-            out.push((Node::Gap { layer: tl, edge: e2, gap: g, into }, here.dist(p) + pen, p));
+            let (l, r) = self.portal(tl, e2, g, into, ctx.who, ins.half);
+            out.push((Node::Gap { layer: tl, edge: e2, gap: g, into }, pen, Pass::Portal(l, r)));
         }
     }
 
-    /// The moves from a node: (node, step cost, point).
-    fn expand(&self, ctx: &SearchCtx, node: Node, here: V, cache: &mut SearchCache, out: &mut Vec<(Node, f64, V)>) {
+    /// The moves from a node: (node, penalty, how it passes).
+    fn expand(&self, ctx: &SearchCtx, node: Node, here: V, cache: &mut SearchCache, out: &mut Vec<(Node, f64, Pass)>) {
         let pts = &self.sites.pts;
         // a plane fanout ends at the via it arrives at: a new one costs a via (an existing one
         // of its net nothing more), as the board's cost counts it (see `improve`)
         let via_pen = |site: usize, cache: &mut SearchCache| -> Option<f64> {
             let pen = self.via_penalty(site, ctx.net, cache)?;
             Some(if ctx.to_plane {
-                let made = if self.sketch.site_wires[site].is_empty() { self.params.via_cost } else { 0.0 };
+                let made = if self.sketch.site_wires[site].is_empty() { self.via_cost(ctx.net) } else { 0.0 };
                 pen + made + 0.8 * self.sites.blocking[site] as f64
             } else {
                 pen
@@ -188,7 +229,7 @@ impl Router<'_> {
                     let loc = self.sketch.local(t, tl, ti);
                     let Some(idx) = loc.items.iter().position(|it| *it == BoundaryItem::Gap { k: k_here, g: gap }) else { continue };
                     let r = loc.region[idx];
-                    self.gap_moves(ctx, tl, ti, here, &[r], Some(k_here), cache, out);
+                    self.gap_moves(ctx, tl, ti, &[r], Some(k_here), cache, out);
                     // the vias and branch nodes at its corners (also at the ends of the edge
                     // crossed: the wire reaches them in this triangle)
                     for k in 0..3 {
@@ -198,15 +239,14 @@ impl Router<'_> {
                             continue;
                         }
                         let Some(pen) = via_pen(site, cache) else { continue };
-                        let p = t.verts[vi].p;
-                        out.push((Node::Site { site, layer: tl, changed: false }, here.dist(p) + pen, p));
+                        out.push((Node::Site { site, layer: tl, changed: false }, pen, Pass::Point(t.verts[vi].p)));
                     }
                     // the wires of the target's tree through it, beside this region, where a new
                     // branch node would end the connection
                     for &(w, i) in ctx.branches.get(&(tl, ti)).into_iter().flatten() {
                         if self.chord_regions(tl, ti, w, i).contains(&r) {
                             let p = self.branch_point(tl, w, i);
-                            out.push((Node::Branch { layer: tl, wire: w, step: i }, here.dist(p), p));
+                            out.push((Node::Branch { layer: tl, wire: w, step: i }, 0.0, Pass::Point(p)));
                         }
                     }
                     // free via sites inside it, in this region
@@ -216,19 +256,20 @@ impl Router<'_> {
                                 continue;
                             }
                             let Some(pen) = via_pen(s, cache) else { continue };
-                            out.push((Node::Site { site: s, layer: tl, changed: false }, here.dist(pts[s]) + pen, pts[s]));
+                            out.push((Node::Site { site: s, layer: tl, changed: false }, pen, Pass::Point(pts[s])));
                         }
                     }
                 }
             }
             Node::Site { site, layer: tl, changed: false } => {
-                // a branch node is no via: no layer change there
+                // a branch node is no via: no layer change there; onto a layer where the site
+                // is no vertex yet only where the search may place new vias
                 if self.sketch.site_node[site].is_some() {
                     return;
                 }
                 for (tl2, t2) in self.tris.iter().enumerate() {
-                    if tl2 != tl && (self.sketch.site_vertex[site][tl2] != usize::MAX || self.sketch.site_usable(t2, site, pts)) {
-                        out.push((Node::Site { site, layer: tl2, changed: true }, self.params.via_cost, here));
+                    if tl2 != tl && (self.sketch.site_vertex[site][tl2] != usize::MAX || (ctx.new_vias && self.sketch.site_usable(t2, site, pts))) {
+                        out.push((Node::Site { site, layer: tl2, changed: true }, self.via_cost(ctx.net), Pass::Point(here)));
                     }
                 }
             }
@@ -236,7 +277,7 @@ impl Router<'_> {
                 let t = &self.tris[tl];
                 if let Some(ti) = self.sketch.between(t, tl, wire, step) {
                     let regions = self.chord_regions(tl, ti, wire, step);
-                    self.gap_moves(ctx, tl, ti, here, &regions, None, cache, out);
+                    self.gap_moves(ctx, tl, ti, &regions, None, cache, out);
                 }
             }
             Node::Site { site, layer: tl, changed: true } => {
@@ -246,7 +287,7 @@ impl Router<'_> {
                     // a free site: into the region it lies in
                     let ti = t.site_tri[site];
                     let r = self.sketch.local(t, tl, ti).region[self.site_gap(tl, site, cache)];
-                    self.gap_moves(ctx, tl, ti, here, &[r], None, cache, out);
+                    self.gap_moves(ctx, tl, ti, &[r], None, cache, out);
                     return;
                 }
                 let mut seen: HashSet<usize> = HashSet::default();
@@ -259,7 +300,7 @@ impl Router<'_> {
                         // at the vertex too: the wire leaves it in this triangle)
                         let k_here = (0..3).find(|&k| t.tris[ti].verts[k] == vi).unwrap();
                         let loc = self.sketch.local(t, tl, ti);
-                        self.gap_moves(ctx, tl, ti, here, &loc.corner_regions[k_here], None, cache, out);
+                        self.gap_moves(ctx, tl, ti, &loc.corner_regions[k_here], None, cache, out);
                     }
                 }
             }
@@ -291,16 +332,17 @@ impl Router<'_> {
         out
     }
 
-    /// One wire per pad, a second one only on the opposite side (see `board::OPPOSITE`); else
-    /// the connection starts or ends on the copper already there.
+    /// Whether a wire may leave pad `pi` through its boundary edge `e`: not side by side with
+    /// the wires already there (`board::side_by_side`); else the connection starts or ends on
+    /// the copper already there.
     fn exit_free(&self, taken: &[V], tl: usize, e: usize, pi: usize) -> bool {
         let d = self.exit_dir(tl, e, pi);
-        taken.iter().all(|x| x.dot(d) < crate::board::OPPOSITE)
+        !taken.iter().any(|&x| crate::board::side_by_side(x, d))
     }
 
     /// Whether a wire of `net` may branch off its tree at p: away from the net's pads
     /// (outside their neck zones), so that no pad has two wires leaving it side by side.
-    fn junction_ok(&self, net: usize, p: V) -> bool {
+    pub(super) fn junction_ok(&self, net: usize, p: V) -> bool {
         !self.board.nets[net].pads.iter().any(|&q| self.board.pads[q].necked_at(p, 0.0))
     }
 
@@ -314,7 +356,7 @@ impl Router<'_> {
             Target::Plane => Vec::new(),
         };
         let width = self.board.width_of(net);
-        let target_centers: Vec<V> = targets.iter().map(|&p| self.board.pads[p].center).collect();
+        let target_anchors: Vec<V> = targets.iter().map(|&p| self.board.pads[p].anchor).collect();
         let mut target_edge: HashMap<(usize, usize), usize> = HashMap::default();
         for &pi in &targets {
             let taken = self.pad_exits(pi);
@@ -325,8 +367,10 @@ impl Router<'_> {
             }
         }
         // the wire necks down near end pads narrower than its class width
+        let who = self.board.who(net, [src, targets.first().copied().unwrap_or(crate::board::NO_PAD)]);
         let ctx = SearchCtx {
             net,
+            who,
             width,
             to_plane,
             new_vias,
@@ -336,30 +380,34 @@ impl Router<'_> {
         };
         // the net's tree so far: the wires connected to a target pad but not to the source
         // may end the connection, those connected to the source but not to a target may start
-        // it, at their vertices (vias, branch nodes) or at a new branch node beside them
+        // it, at their vertices (vias, branch nodes) or at a new branch node beside them. A
+        // plane fanout may end on any wire of its net (each reaches the plane) not connected to
+        // its source
         let (mut src_wires, mut tgt_wires) = (Vec::new(), Vec::new());
-        if !to_plane {
-            let (comp, wires) = self.net_components(net);
-            let pads = &self.board.nets[net].pads;
-            let comp_of = |ps: &[usize]| ps.iter().filter_map(|&s| pads.iter().position(|&q| q == s)).map(|i| comp[i]).collect::<HashSet<_>>();
-            let (src_comp, tgt_comp) = (comp_of(&sources), comp_of(&targets));
-            for (w, c) in wires {
-                if tgt_comp.contains(&c) && !src_comp.contains(&c) {
-                    tgt_wires.push(w);
-                } else if src_comp.contains(&c) && !tgt_comp.contains(&c) {
-                    src_wires.push(w);
-                }
+        let (comp, wires) = self.net_components(net);
+        let pads = &self.board.nets[net].pads;
+        let comp_of = |ps: &[usize]| ps.iter().filter_map(|&s| pads.iter().position(|&q| q == s)).map(|i| comp[i]).collect::<HashSet<_>>();
+        let (src_comp, tgt_comp) = (comp_of(&sources), comp_of(&targets));
+        for (w, c) in wires {
+            if (to_plane || tgt_comp.contains(&c)) && !src_comp.contains(&c) {
+                tgt_wires.push(w);
+            } else if src_comp.contains(&c) && !tgt_comp.contains(&c) {
+                src_wires.push(w);
             }
         }
         let (src_vertices, tgt_vertices) = (self.tree_vertices(net, &src_wires), self.tree_vertices(net, &tgt_wires));
         let (src_branches, tgt_branches) = if new_vias { (self.branch_chords(net, &src_wires), self.branch_chords(net, &tgt_wires)) } else { Default::default() };
         let goal_points: Vec<V> = tgt_vertices.iter().map(|&(s, _)| self.sites.pts[s]).chain(tgt_branches.iter().map(|&(l, w, i, _)| self.branch_point(l, w, i))).collect();
-        let heuristic = |p: V| -> f64 {
+        // the least length still to go from where a move passes
+        let heuristic = |pass: Pass| -> f64 {
             if to_plane {
-                0.0
-            } else {
-                target_centers.iter().chain(goal_points.iter()).map(|c| c.dist(p)).fold(f64::INFINITY, f64::min)
+                return 0.0;
             }
+            let to = |c: &V| match pass {
+                Pass::Portal(l, r) => point_seg_dist(*c, l, r),
+                Pass::Point(p) => c.dist(p),
+            };
+            target_anchors.iter().chain(goal_points.iter()).map(to).fold(f64::INFINITY, f64::min)
         };
         let mut branches: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::default();
         for &(l, w, i, ti) in &tgt_branches {
@@ -368,24 +416,31 @@ impl Router<'_> {
         let ctx = SearchCtx { branches, ..ctx };
 
         // the cheapest way to every node found: (cost, the expanded node it comes from, an
-        // index into `settled`, NONE for a start)
+        // index into `settled`, NONE for a start; its state). The cost of a way is its
+        // penalties plus the least length of its rubber band (the wire pulled tight through
+        // the portals crossed so far): a detour costs the length it adds
         const NONE: u32 = u32::MAX;
-        let mut best: HashMap<Node, (f64, u32)> = HashMap::default();
+        let mut best: HashMap<Node, (f64, u32, u32)> = HashMap::default();
+        // the states: the band and the penalties so far
+        let mut states: Vec<(Band, f64)> = Vec::new();
+        let mut portals = Portals::default();
         // the expanded nodes, each with the index of the one it came from
         let mut settled: Vec<(Node, u32)> = Vec::new();
         let mut heap: Heap = BinaryHeap::new();
         let mut start_of: HashMap<Node, Step> = HashMap::default();
         let mut cache = SearchCache::default();
-        let mut start = |node: Node, cost: f64, p: V, from: Step, heap: &mut Heap| {
+        let mut start = |node: Node, band: Band, pen: f64, pass: Pass, from: Step, heap: &mut Heap, portals: &Portals| {
+            let cost = pen + band.least(portals);
             if best.get(&node).is_none_or(|b| cost < b.0) {
-                best.insert(node, (cost, NONE));
+                best.insert(node, (cost, NONE, states.len() as u32));
+                heap.push(Reverse((OrderedFloat(cost + heuristic(pass)), OrderedFloat(cost), node, states.len() as u32)));
+                states.push((band, pen));
                 start_of.insert(node, from);
-                heap.push(Reverse((OrderedFloat(cost + heuristic(p)), OrderedFloat(cost), node)));
             }
         };
 
         for &pi in &sources {
-            let c = self.board.pads[pi].center;
+            let c = self.board.pads[pi].anchor;
             let taken = self.pad_exits(pi);
             for (tl, es) in &self.pad_edges[pi] {
                 for &e in es.iter().filter(|&&e| self.exit_free(&taken, *tl, e, pi)) {
@@ -394,10 +449,12 @@ impl Router<'_> {
                     let Some(into) = t.edges[e].faces.into_iter().flatten().find(|&f| t.is_free(f)) else { continue };
                     for g in 0..=n {
                         let node = Node::Gap { layer: *tl, edge: e, gap: g, into };
-                        let p = self.gap_point(*tl, e, g, net, width / 2.0);
+                        let ins = self.gap_insert(&ctx, *tl, e, g);
                         // the pad's side must hold the wire, as every edge it crosses
-                        let Some(pen) = self.edge_penalty(*tl, e, &Insert { gap: g, net, half: ctx.width_at(p) / 2.0 }, &mut cache) else { continue };
-                        start(node, c.dist(p) + pen, p, Step::PadStart(pi), &mut heap);
+                        let Some(pen) = self.edge_penalty(*tl, e, &ins, &mut cache) else { continue };
+                        let (l, r) = self.portal(*tl, e, g, into, who, ins.half);
+                        let band = Band::at(c, 0.0).through(&mut portals, l, r);
+                        start(node, band, pen, Pass::Portal(l, r), Step::PadStart(pi), &mut heap, &portals);
                     }
                 }
             }
@@ -405,10 +462,12 @@ impl Router<'_> {
         // at a vertex of the source's tree, or at a new branch node on one of its wires (the
         // node's site comes when it is placed)
         for &(site, layer) in &src_vertices {
-            start(Node::Site { site, layer, changed: true }, 0.0, self.sites.pts[site], Step::Node { site, layer }, &mut heap);
+            let p = self.sites.pts[site];
+            start(Node::Site { site, layer, changed: true }, Band::at(p, 0.0), 0.0, Pass::Point(p), Step::Node { site, layer }, &mut heap, &portals);
         }
         for &(layer, wire, step, _) in &src_branches {
-            start(Node::Branch { layer, wire, step }, 0.0, self.branch_point(layer, wire, step), Step::Node { site: usize::MAX, layer }, &mut heap);
+            let p = self.branch_point(layer, wire, step);
+            start(Node::Branch { layer, wire, step }, Band::at(p, 0.0), 0.0, Pass::Point(p), Step::Node { site: usize::MAX, layer }, &mut heap, &portals);
         }
 
         enum Goal {
@@ -417,25 +476,26 @@ impl Router<'_> {
             /// a vertex of the target's tree, or a new branch node on a wire of it
             Vertex,
         }
-        let mut closed: HashSet<Node> = HashSet::default();
         let mut expansions = 0usize;
         let mut goal: Option<(Node, Goal)> = None;
-        let mut succ: Vec<(Node, f64, V)> = Vec::new();
+        let mut succ: Vec<(Node, f64, Pass)> = Vec::new();
         // the triangles and via sites on the path to the node expanded, marked with its number
         let mut tri_mark: Vec<Vec<usize>> = self.tris.iter().map(|t| vec![0; t.tris.len()]).collect();
         let mut site_mark: Vec<usize> = vec![0; self.sites.pts.len()];
-        while let Some(Reverse((_, OrderedFloat(cost), node))) = heap.pop() {
-            if closed.contains(&node) || best.get(&node).is_some_and(|b| cost > b.0 + 1e-12) {
+        // a node is expanded again when a cheaper way to it turns up later (its cost depends on
+        // the way: the band pulled through it), as in triangulation A*
+        while let Some(Reverse((_, _, node, state))) = heap.pop() {
+            if best[&node].2 != state {
                 continue;
             }
-            closed.insert(node);
             let here_idx = settled.len() as u32;
             settled.push((node, best[&node].1));
             expansions += 1;
             if expansions > self.params.max_expansions {
                 break;
             }
-            let here = self.node_point(node, net, width / 2.0);
+            let here = self.node_point(node, who, width / 2.0);
+            let (band, pen0) = states[best[&node].2 as usize];
             match node {
                 Node::Gap { layer, edge, .. } => {
                     if let Some(&pi) = ctx.target_edge.get(&(layer, edge)) {
@@ -451,9 +511,8 @@ impl Router<'_> {
                     goal = Some((node, Goal::Vertex));
                     break;
                 }
-                // a plane fanout ends at a via of its own (one no wire uses yet) while routing:
-                // the improvement passes join fanouts at shared vias where that is better
-                Node::Site { site, changed: false, .. } if to_plane && (self.share_vias || self.sketch.site_wires[site].is_empty()) => {
+                // a plane fanout ends at any via it arrives at
+                Node::Site { changed: false, .. } if to_plane => {
                     goal = Some((node, Goal::Plane));
                     break;
                 }
@@ -479,7 +538,7 @@ impl Router<'_> {
             }
             let on_path_tri = |(l, f): (usize, usize)| tri_mark[l][f] == expansions;
             let on_path_site = |s: usize| site_mark[s] == expansions;
-            for (next, step_cost, p) in succ.drain(..) {
+            for (next, pen, pass) in succ.drain(..) {
                 let again = match (node, next) {
                     (_, Node::Gap { .. }) => from(next).is_some_and(on_path_tri),
                     (Node::Site { site: s0, .. }, Node::Site { site, .. }) => site != s0 && on_path_site(site),
@@ -504,15 +563,31 @@ impl Router<'_> {
                 if again || across_to_end {
                     continue;
                 }
-                let nc = cost + step_cost;
+                let nb = match pass {
+                    Pass::Portal(l, r) => band.through(&mut portals, l, r),
+                    Pass::Point(p) => Band::at(p, band.to(&portals, p)),
+                };
+                let np = pen0 + pen;
+                // into a target pad, the wire is finished: its whole length, to the pad's anchor
+                let (nc, h) = match next {
+                    Node::Gap { layer, edge, .. } if ctx.target_edge.contains_key(&(layer, edge)) => (np + nb.to(&portals, self.board.pads[ctx.target_edge[&(layer, edge)]].anchor), 0.0),
+                    _ => (np + nb.least(&portals), heuristic(pass)),
+                };
                 if best.get(&next).is_none_or(|b| nc < b.0 - 1e-12) {
-                    best.insert(next, (nc, here_idx));
-                    heap.push(Reverse((OrderedFloat(nc + heuristic(p)), OrderedFloat(nc), next)));
+                    best.insert(next, (nc, here_idx, states.len() as u32));
+                    heap.push(Reverse((OrderedFloat(nc + h), OrderedFloat(nc), next, states.len() as u32)));
+                    states.push((nb, np));
                 }
             }
         }
 
-        let (_, goal_kind) = goal?;
+        let (goal_node, goal_kind) = goal?;
+        // the wire's length: its band, ended at the target pad's anchor or the vertex it ends at
+        let (band, _) = states[best[&goal_node].2 as usize];
+        let geo_len = match goal_kind {
+            Goal::Pad(pi) => band.to(&portals, self.board.pads[pi].anchor),
+            Goal::Plane | Goal::Vertex => band.to(&portals, self.node_point(goal_node, who, width / 2.0)),
+        };
         // the goal is the node expanded last
         let mut chain: Vec<Node> = Vec::new();
         let mut k = settled.len() as u32 - 1;
@@ -525,19 +600,12 @@ impl Router<'_> {
         let mut steps = vec![first];
         let mut gaps = Vec::new();
         let mut nodes = Vec::new();
-        let mut geo_len = 0.0;
-        let mut prev = match first {
-            Step::PadStart(p) => self.board.pads[p].center,
-            _ => self.node_point(chain[0], net, width / 2.0),
-        };
         if let Node::Branch { layer, wire, step } = chain[0] {
             nodes.push((layer, wire, step));
         }
         let last = chain.len() - 1;
         for (i, n) in chain.iter().enumerate() {
-            let pt = self.node_point(*n, net, width / 2.0);
-            geo_len += prev.dist(pt);
-            prev = pt;
+            let pt = self.node_point(*n, who, width / 2.0);
             match *n {
                 Node::Gap { layer, edge, gap, .. } => {
                     steps.push(Step::Cross { layer, edge });
@@ -563,10 +631,9 @@ impl Router<'_> {
             }
         }
         if let Goal::Pad(pi) = goal_kind {
-            geo_len += prev.dist(self.board.pads[pi].center);
             steps.push(Step::PadEnd(pi));
         }
-        Some(Found { steps, gaps, geo_len, nodes })
+        Some(Found { steps, gaps, who, geo_len, nodes })
     }
 
     /// The vertices of a net's tree on the given wires, per layer: its vias (on every layer)
@@ -670,6 +737,13 @@ impl Router<'_> {
                 c = n;
             }
             r
+        }
+        // pads joined in copper (by the fixed wiring)
+        for (i, &p) in pads.iter().enumerate() {
+            if let Some(j) = pads.iter().position(|&q| q == self.board.pads[p].joined) {
+                let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                parent[a] = b;
+            }
         }
         let mut wires: Vec<(usize, usize)> = Vec::new();
         for (wi, w) in self.sketch.wires.iter().enumerate().filter(|(_, w)| w.alive && w.net == net) {

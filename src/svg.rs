@@ -88,7 +88,7 @@ pub fn draw_embedding(s: &mut Svg, b: &Board, emb: &crate::embed::Embedding) {
         for pc in &w.pieces {
             s.polyline(&pc.pts, LAYER_COLORS[pc.layer % LAYER_COLORS.len()], pc.width, 0.95);
         }
-        let r = b.class_of(w.net).via.diameter / 2.0;
+        let r = b.class_of(w.who.net).via.diameter / 2.0;
         for v in &w.vias {
             s.circle(v.at, r, "#e0e0e0", "none", 0.0, 0.9);
         }

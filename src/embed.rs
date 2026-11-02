@@ -1,7 +1,7 @@
 //! The embedded result (wires as pieces of polylines with arcs, and vias) and its geometric
 //! verification against the clearance rules.
 
-use crate::board::{Board, ObstacleKind};
+use crate::board::{Board, ObstacleKind, Who};
 use crate::geom::{seg_seg_dist, V};
 use crate::rules::Obj;
 use rayon::prelude::*;
@@ -32,7 +32,8 @@ pub struct ViaOut {
 
 #[derive(Debug, Clone, Default)]
 pub struct WireGeom {
-    pub net: usize,
+    /// its net and the pads it ends at
+    pub who: Who,
     pub pieces: Vec<Piece>,
     pub vias: Vec<ViaOut>,
 }
@@ -54,7 +55,8 @@ struct Item {
     /// its index among the items
     id: usize,
     wire: usize,
-    net: usize,
+    /// its wire's net and end pads (a via may touch every pad of its net)
+    who: Who,
     /// None: a via (all layers)
     layer: Option<usize>,
     a: V,
@@ -116,13 +118,13 @@ fn copper_items(b: &Board, emb: &Embedding) -> Vec<Item> {
                 for q in sub.windows(2) {
                     let bulge = arc.map_or(0.0, |a| crate::geom::sagitta(a.r, q[0].dist(q[1])));
                     let (lo, hi) = crate::geom::bbox(&[q[0], q[1]]);
-                    items.push(Item { id: items.len(), wire: wi, net: w.net, layer: Some(pc.layer), a: q[0], b: q[1], half: pc.width / 2.0 + bulge, bb: AABB::from_corners([lo.x, lo.y], [hi.x, hi.y]) });
+                    items.push(Item { id: items.len(), wire: wi, who: w.who, layer: Some(pc.layer), a: q[0], b: q[1], half: pc.width / 2.0 + bulge, bb: AABB::from_corners([lo.x, lo.y], [hi.x, hi.y]) });
                 }
             }
         }
         for v in &w.vias {
-            let r = b.class_of(w.net).via.diameter / 2.0;
-            items.push(Item { id: items.len(), wire: wi, net: w.net, layer: None, a: v.at, b: v.at, half: r, bb: AABB::from_point([v.at.x, v.at.y]) });
+            let r = b.class_of(w.who.net).via.diameter / 2.0;
+            items.push(Item { id: items.len(), wire: wi, who: w.who, layer: None, a: v.at, b: v.at, half: r, bb: AABB::from_point([v.at.x, v.at.y]) });
         }
     }
     items
@@ -165,26 +167,27 @@ pub fn verify(b: &Board, emb: &Embedding) -> Vec<Violation> {
             };
             // every pair once
             for ot in tree.locate_in_envelope_intersecting(near(it, it.half + widest + reach)).filter(|ot| ot.id > it.id) {
-                if ot.net == it.net || it.layer.zip(ot.layer).is_some_and(|(l1, l2)| l1 != l2) {
+                if ot.who.net == it.who.net || it.layer.zip(ot.layer).is_some_and(|(l1, l2)| l1 != l2) {
                     continue;
                 }
-                let need = it.half + ot.half + b.clearance(Some(it.net), it.obj(), Some(ot.net), ot.obj());
+                let need = it.half + ot.half + b.clearance(Some(it.who.net), it.obj(), Some(ot.who.net), ot.obj());
                 add(Of::Wires(it.wire.min(ot.wire), it.wire.max(ot.wire)), vec![it.wire, ot.wire], seg_seg_dist(it.a, it.b, ot.a, ot.b), need);
             }
             for ob in oindex.locate_in_envelope_intersecting(near(it, it.half + reach)) {
                 let oi = ob.obstacle;
                 let o = &b.obstacles[oi];
-                if b.own_copper(oi, it.net) || it.layer.zip(o.layer).is_some_and(|(l1, l2)| l1 != l2) {
+                let touches = if it.layer.is_some() { b.touches(oi, it.who) } else { b.own_copper(oi, it.who.net) };
+                if touches || it.layer.zip(o.layer).is_some_and(|(l1, l2)| l1 != l2) {
                     continue;
                 }
                 if matches!((o.kind, it.obj()), (ObstacleKind::ViaKeepout, Obj::Wire) | (ObstacleKind::WireKeepout, Obj::Via)) {
                     continue;
                 }
-                let need = it.half + b.clearance(Some(it.net), it.obj(), o.net, b.obstacle_obj(oi));
+                let need = it.half + b.obstacle_clearance(Some(it.who.net), it.obj(), oi);
                 let d = if it.layer.is_none() { o.poly.dist(it.a) } else { o.poly.seg_dist(it.a, it.b) };
                 add(Of::Obstacle(it.wire, oi), vec![it.wire], d, need);
             }
-            let need = it.half + b.clearance(Some(it.net), it.obj(), None, Obj::Area);
+            let need = it.half + b.clearance(Some(it.who.net), it.obj(), None, Obj::Area);
             add(Of::Outline(it.wire), vec![it.wire], b.outline.edges().map(|(p, q)| seg_seg_dist(it.a, it.b, p, q)).fold(f64::INFINITY, f64::min), need);
             out
         })
@@ -195,9 +198,7 @@ pub fn verify(b: &Board, emb: &Embedding) -> Vec<Violation> {
     out
 }
 
-/// Pads two wires leave side by side: less than a right angle apart. (The router allows a
-/// second wire only on the opposite side, see `board::OPPOSITE`; the margin is for a band that
-/// leaves over a corner of the outline.) A wire leaves a pad where a piece of it starts or ends
+/// Pads two wires leave side by side (`board::side_by_side`, the rule the router keeps). A wire leaves a pad where a piece of it starts or ends
 /// inside the pad's outline on its layer, through the side of the outline it crosses; its
 /// direction is that side's outward normal (`Pad::exit_dir`).
 pub fn pad_exits(b: &Board, emb: &Embedding) -> Vec<Violation> {
@@ -206,7 +207,7 @@ pub fn pad_exits(b: &Board, emb: &Embedding) -> Vec<Violation> {
         for pc in &w.pieces {
             for pts in [pc.pts.clone(), pc.pts.iter().rev().copied().collect::<Vec<V>>()] {
                 let Some(&first) = pts.first() else { continue };
-                for (pi, pad) in b.pads.iter().enumerate().filter(|(_, p)| p.net == Some(w.net)) {
+                for (pi, pad) in b.pads.iter().enumerate().filter(|(_, p)| p.net == Some(w.who.net)) {
                     let Some((_, poly)) = pad.shapes.iter().find(|(l, _)| *l == pc.layer) else { continue };
                     if !poly.contains(first) {
                         continue;
@@ -224,7 +225,7 @@ pub fn pad_exits(b: &Board, emb: &Embedding) -> Vec<Violation> {
     for (pi, ex) in exits.iter().enumerate() {
         for (i, &(wa, da)) in ex.iter().enumerate() {
             for &(wb, db) in &ex[i + 1..] {
-                if da.dot(db) > 0.0 {
+                if crate::board::side_by_side(da, db) {
                     out.push(Violation { wires: vec![wa, wb], at: b.pads[pi].center });
                 }
             }
@@ -268,8 +269,12 @@ pub fn unconnected(b: &Board, emb: &Embedding) -> usize {
             if has_plane && b.pads[pi].through_hole {
                 join(&mut parent, i, plane);
             }
+            // pads joined in copper (by the fixed wiring)
+            if let Some(j) = net.pads.iter().position(|&q| q == b.pads[pi].joined) {
+                join(&mut parent, i, j);
+            }
         }
-        for w in emb.wires.iter().filter(|w| w.net == ni) {
+        for w in emb.wires.iter().filter(|w| w.who.net == ni) {
             for pc in &w.pieces {
                 let (Some(&s), Some(&e)) = (pc.pts.first(), pc.pts.last()) else { continue };
                 let (xs, xe) = (at(&mut parent, s, pc.layer), at(&mut parent, e, pc.layer));

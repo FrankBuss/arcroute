@@ -11,7 +11,7 @@
 //! edges the triangulation edits made are checked for room, and the wires that lost theirs
 //! are ripped up.
 
-use crate::board::{Board, ObstacleKind, Pad};
+use crate::board::{Board, ObstacleKind, Pad, Who};
 use crate::geom::{orient, point_seg_dist, V};
 use crate::sites::Sites;
 use crate::sketch::{Assume, BoundaryItem, Insert, Sketch, Step, Wire};
@@ -24,6 +24,8 @@ use std::collections::BinaryHeap;
 #[derive(Debug, Clone)]
 pub struct RouteParams {
     pub via_cost: f64,
+    /// cost of a via of a plane net (mm of trace): a plane pad's fanout stays short
+    pub plane_via_cost: f64,
     /// rip-up price of a standard wire in pass 1 (mm of trace); grows linearly with the pass
     pub ripup_cost: f64,
     pub history_cost: f64,
@@ -35,7 +37,7 @@ pub struct RouteParams {
 
 impl Default for RouteParams {
     fn default() -> Self {
-        RouteParams { via_cost: 12.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, seed: 1 }
+        RouteParams { via_cost: 12.0, plane_via_cost: 2.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, seed: 1 }
     }
 }
 
@@ -81,8 +83,10 @@ pub struct Router<'a> {
     rng: u64,
     /// via sites no wire uses any more whose vertices are still to be removed
     orphans: Vec<usize>,
-    /// whether a plane fanout may end at a via other wires use (see `improve`)
-    share_vias: bool,
+    /// in the improvement passes (see `improve`): a plane fanout may end at a via other wires
+    /// use, and the search prices what the board's cost does (no congestion history: that is
+    /// the negotiation's means of spreading wires out, not a cost of the board)
+    improving: bool,
 }
 
 /// A path a search found.
@@ -91,6 +95,8 @@ struct Found {
     steps: Vec<Step>,
     /// (layer, edge, gap, width) per crossing
     gaps: Vec<(usize, usize, usize, f64)>,
+    /// the wire as copper the search priced the gaps for (ending at the connection's pads)
+    who: Who,
     geo_len: f64,
     /// the new branch nodes it starts or ends at (their sites come when they are placed):
     /// (layer, wire split, its step before)
@@ -98,6 +104,7 @@ struct Found {
 }
 
 mod improve;
+mod pull;
 mod negotiate;
 mod search;
 mod vertices;
@@ -151,7 +158,7 @@ impl<'a> Router<'a> {
             rip_count: 0,
             rng: seed,
             orphans: Vec::new(),
-            share_vias: false,
+            improving: false,
         }
     }
 
@@ -205,7 +212,8 @@ impl<'a> Router<'a> {
             if pads.len() < 2 {
                 continue;
             }
-            // Prim's MST over pad centres
+            // Prim's MST over pad centres; pads joined in copper (by the fixed wiring) are
+            // connected already
             let mut in_tree = vec![false; pads.len()];
             in_tree[0] = true;
             for _ in 1..pads.len() {
@@ -218,7 +226,7 @@ impl<'a> Router<'a> {
                         if in_tree[j] {
                             continue;
                         }
-                        let d = self.board.pads[pi].center.dist(self.board.pads[pj].center);
+                        let d = if self.board.pads[pi].joined == self.board.pads[pj].joined { 0.0 } else { self.board.pads[pi].center.dist(self.board.pads[pj].center) };
                         if best.map(|b| d < b.0).unwrap_or(true) {
                             best = Some((d, i, j));
                         }
@@ -226,10 +234,18 @@ impl<'a> Router<'a> {
                 }
                 let (_, i, j) = best.unwrap();
                 in_tree[j] = true;
+                if self.board.pads[pads[i]].joined == self.board.pads[pads[j]].joined {
+                    continue;
+                }
                 let straight = self.board.pads[pads[i]].center.dist(self.board.pads[pads[j]].center);
                 self.conns.push(Conn { net: ni, src: pads[i], target: Target::Pad(pads[j]), wire: None, rips: 0, given_up: false, straight, len: 0.0, rand: 1.0 });
             }
         }
+    }
+
+    /// The cost of a via of `net`.
+    pub(super) fn via_cost(&self, net: usize) -> f64 {
+        if self.board.nets[net].plane_layers.is_empty() { self.params.via_cost } else { self.params.plane_via_cost }
     }
 
     /// Connections without a wire.

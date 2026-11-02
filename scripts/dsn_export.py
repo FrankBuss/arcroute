@@ -9,6 +9,9 @@ usage: env -u DISPLAY <kicad AppImage> python3.11 dsn_export.py board.kicad_pcb 
 - --protect NET: the net's existing wires and vias are kept (type protect)
 - --typed TYPE=UM: custom design rules the DSN export does not carry, as Specctra typed
   clearances (e.g. wire_wire=127), added to the design rule and to every class rule
+- connector pads (KiCad pad type "Connector") are no SMD pads to KiCad's custom rules, so
+  they and the wires beside them keep their net classes' clearances: their pins get padstacks
+  with a rule of their own (the pad's class clearance), which no typed clearance names
 """
 import re
 import sys
@@ -50,5 +53,36 @@ for layer in opts['--power']:
     t = re.sub(r'(\(layer %s\s*\n\s*\(type )signal(\))' % re.escape(layer), r'\1power\2', t)
 for net in opts['--protect']:
     t = re.sub(r'(\((?:wire|via) [^\n]*\(net "?%s"?\)\(type )route(\))' % re.escape(net), r'\1protect\2', t)
+# connector pads: (reference, pin) -> the clearance of the pad's class (um)
+conn = {}
+for fp in board.GetFootprints():
+    for pad in fp.Pads():
+        if pad.GetAttribute() == pcbnew.PAD_ATTRIB_CONN:
+            conn[(fp.GetReference(), pad.GetNumber())] = round(pad.GetOwnClearance(pad.GetLayer()) / 1000)
+# the image of every component reference
+image_of = {}
+for m in re.finditer(r'\(component ("[^"]*"|\S+)\s*\n((?:\s*\(place [^\n]*\n)+)', t):
+    for ref in re.findall(r'\(place ("[^"]*"|\S+) ', m.group(2)):
+        image_of[ref.strip('"')] = m.group(1)
+# per image: pin -> clearance, the same for every component of the image
+rules = {}
+for (ref, pin), c in conn.items():
+    pins = rules.setdefault(image_of[ref], {})
+    if pins.setdefault(pin, c) != c:
+        sys.exit('pin %s of image %s has different clearances' % (pin, image_of[ref]))
+added = set()
+for image, pins in rules.items():
+    start = t.index('(image %s\n' % image)
+    end = t.index('\n    (', start + 1)
+    block = t[start:end]
+    for pin, c in pins.items():
+        m = re.search(r'\(pin (\S+) %s ' % re.escape(pin), block)
+        name = '%s_clearance_%d' % (m.group(1), c)
+        block = block[:m.start(1)] + name + block[m.end(1):]
+        added.add((m.group(1), name, c))
+    t = t[:start] + block + t[end:]
+for old, name, c in sorted(added):
+    m = re.search(r'\n    \(padstack %s\n(.*?)\n    \)' % re.escape(old), t, re.S)
+    t = t.replace(m.group(0), m.group(0) + '\n    (padstack %s\n%s\n      (rule (clearance %d))\n    )' % (name, m.group(1), c), 1)
 open(dst, 'w').write(t)
 print('wrote', dst)

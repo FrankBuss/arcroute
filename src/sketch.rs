@@ -12,7 +12,7 @@
 //! topologically: a wire passing through the polygon crosses a new diagonal exactly when its
 //! entry and exit lie on different sides of the diagonal on the polygon's boundary.
 
-use crate::board::Board;
+use crate::board::{Board, Who, NO_PAD};
 use crate::geom::{orient, point_seg_dist, segs_intersect, V};
 use crate::space::{point_tree, Lump, PointTree, Space, WireKind};
 use crate::tri::{covering, LayerTri};
@@ -60,11 +60,11 @@ pub struct EdgeState {
     pub history: f64,
 }
 
-/// A wire to be inserted at gap `gap` of an edge: its net and half width.
+/// A wire to be inserted at gap `gap` of an edge: what it is to copper and its half width.
 #[derive(Debug, Clone, Copy)]
 pub struct Insert {
     pub gap: usize,
-    pub net: usize,
+    pub who: Who,
     pub half: f64,
 }
 
@@ -157,20 +157,21 @@ pub struct Sketch {
     /// edges made by edits of the triangulation since the last `take_touched`
     touched: Vec<(usize, usize)>,
     /// the fixed copper around the edges
-    space: Space,
+    space: Arc<Space>,
     /// every via site
     site_tree: PointTree,
-    /// rooms computed: (layer, edge, gap, net, half) -> (edge version, the last change of a
-    /// site near the edge, room)
+    /// rooms computed: (layer, edge, gap, inserted wire as the copper near the edge sees it,
+    /// half) -> (edge version, the last change of a site near the edge, room)
     rooms: Cache<FxHashMap<RoomKey, (u32, u64, f64)>>,
     /// per site: when its via or branch node last came, went or changed (a count of changes)
     site_changed: Vec<u64>,
     changes: u64,
-    /// whether a wire passes an edge past the fixed copper alone: (layer, edge, net, half)
-    passes: Cache<FxHashMap<(usize, usize, usize, u64), bool>>,
+    /// whether a wire passes an edge past the fixed copper alone: (layer, edge, wire as the
+    /// copper near the edge sees it, half)
+    passes: Cache<FxHashMap<(usize, usize, Who, u64), bool>>,
 }
 
-type RoomKey = (usize, usize, usize, usize, u64);
+type RoomKey = (usize, usize, usize, Option<Who>, u64);
 
 impl Sketch {
     pub fn new(b: &Board, tris: &[LayerTri], site_pts: &[V], via_radius: f64) -> Sketch {
@@ -186,7 +187,7 @@ impl Sketch {
             edge_version: tris.iter().map(|t| vec![0u32; t.edges.len()]).collect(),
             cache: Cache::new(tris.iter().map(|t| vec![None; t.tris.len()]).collect()),
             touched: Vec::new(),
-            space: Space::new(b, tris, via_radius),
+            space: Arc::new(Space::new(b, tris, via_radius)),
             site_tree: point_tree(site_pts.iter().copied().zip(0..)),
             rooms: Cache::new(FxHashMap::default()),
             site_changed: vec![0; site_pts.len()],
@@ -233,8 +234,10 @@ impl Sketch {
     /// vertex `vi`: from a sample of an obstacle's or the outline's copper the clearance, a
     /// little more so that the disks of neighbouring samples cover the outline between them;
     /// from a via its radius and the clearance, from a branch node the spacing of two wires;
-    /// nothing from the wire's own copper or from a vertex without copper.
-    pub fn vertex_margin(&self, b: &Board, t: &LayerTri, vi: usize, net: usize, half: f64, assume: &Assume) -> f64 {
+    /// nothing from copper the wire may touch (`Board::touches`) or from a vertex without
+    /// copper.
+    pub fn vertex_margin(&self, b: &Board, t: &LayerTri, vi: usize, who: Who, half: f64, assume: &Assume) -> f64 {
+        let net = who.net;
         let vert = &t.verts[vi];
         if let Some(site) = vert.site {
             if assume.no_vias || assume.freed.contains(&site) || self.site_net[site].is_none() {
@@ -248,23 +251,38 @@ impl Sketch {
         }
         match vert.owner {
             None => covering(b.wire_edge_margin(net, half)),
-            Some(oi) => b.wire_margin(net, half, oi).map_or(0.0, covering),
+            Some(oi) => b.wire_margin(who, half, oi).map_or(0.0, covering),
         }
     }
 
-    /// The net of the copper at a vertex (a pad's or a placed via's), if any.
-    fn copper_net(&self, b: &Board, t: &LayerTri, v: usize) -> Option<usize> {
+    /// What wire `wi` is to copper: its net and the pads it ends at.
+    pub fn who(&self, b: &Board, wi: usize) -> Who {
+        let w = &self.wires[wi];
+        let start = match w.steps.first() {
+            Some(Step::PadStart(p)) => *p,
+            _ => NO_PAD,
+        };
+        let end = match w.steps.last() {
+            Some(Step::PadEnd(p)) => *p,
+            _ => NO_PAD,
+        };
+        b.who(w.net, [start, end])
+    }
+
+    /// Whether a wire may touch the copper at vertex v: a via or branch node of its net, or an
+    /// obstacle it touches (`Board::touches`).
+    fn touches(&self, b: &Board, t: &LayerTri, v: usize, who: Who) -> bool {
         match (t.verts[v].site, t.verts[v].owner) {
-            (Some(site), _) => self.site_net[site],
-            (None, Some(oi)) => b.obstacles[oi].net,
-            (None, None) => None,
+            (Some(site), _) => self.site_net[site] == Some(who.net),
+            (None, Some(oi)) => b.touches(oi, who),
+            (None, None) => false,
         }
     }
 
-    /// Whether two wires of nets na and nb both meet the copper at vertex v (it is of their
-    /// net): around it they keep no spacing from each other.
-    pub fn meet_at(&self, b: &Board, t: &LayerTri, v: usize, na: usize, nb: usize) -> bool {
-        na == nb && self.copper_net(b, t, v) == Some(na)
+    /// Whether two wires both meet the copper at vertex v (both may touch it): around it they
+    /// keep no spacing from each other.
+    pub fn meet_at(&self, b: &Board, t: &LayerTri, v: usize, wa: Who, wb: Who) -> bool {
+        wa.net == wb.net && self.touches(b, t, v, wa) && self.touches(b, t, v, wb)
     }
 
     /// Free length of an edge (a cut between two obstacles): its length minus what the wires
@@ -282,12 +300,13 @@ impl Sketch {
         if !assume.gone.is_empty() || !assume.freed.is_empty() || assume.no_vias {
             return self.room_uncached(b, t, layer, edge, ins, assume);
         }
-        let key = ins.map_or((layer, edge, usize::MAX, usize::MAX, 0), |n| (layer, edge, n.gap, n.net, n.half.to_bits()));
-        let version = self.edge_version[layer][edge];
         // the room is as before while the edge's wires and the vias and branch nodes as far
         // around it as `room_uncached` looks are
         let depth = (self.edges[layer][edge].crossings.len() + usize::from(ins.is_some())).saturating_sub(1);
-        let changed = self.site_tree.locate_in_envelope(self.near_edge(t, edge, self.space.reach(depth))).map(|g| self.site_changed[g.data]).max().unwrap_or(0);
+        let near = self.near_edge(t, edge, self.space.reach(depth));
+        let key = ins.map_or((layer, edge, usize::MAX, None, 0), |n| (layer, edge, n.gap, Some(Self::who_in(b, n.who, &near)), n.half.to_bits()));
+        let version = self.edge_version[layer][edge];
+        let changed = self.site_tree.locate_in_envelope(near).map(|g| self.site_changed[g.data]).max().unwrap_or(0);
         if let Some(&(v, c, r)) = self.rooms.lock().get(&key) {
             if v == version && c == changed {
                 return r;
@@ -296,6 +315,12 @@ impl Sketch {
         let r = self.room_uncached(b, t, layer, edge, ins, assume);
         self.rooms.lock().insert(key, (version, changed, r));
         r
+    }
+
+    /// A wire as the copper within a box sees it (`Board::who_within`).
+    fn who_in(b: &Board, who: Who, bx: &AABB<[f64; 2]>) -> Who {
+        let (lo, hi) = (bx.lower(), bx.upper());
+        b.who_within(who, V { x: lo[0], y: lo[1] }, V { x: hi[0], y: hi[1] })
     }
 
     /// The box around edge `edge` as far as `r`.
@@ -312,24 +337,24 @@ impl Sketch {
 
     fn room_uncached(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, ins: Option<&Insert>, assume: &Assume) -> f64 {
         let e = &t.edges[edge];
-        let mut seq: Vec<(usize, f64)> = Vec::new();
+        let mut seq: Vec<(Who, f64)> = Vec::new();
         let crossings = &self.edges[layer][edge].crossings;
         for (i, c) in crossings.iter().enumerate() {
             if let Some(n) = ins.filter(|n| n.gap == i) {
-                seq.push((n.net, n.half));
+                seq.push((n.who, n.half));
             }
             if !assume.gone.contains(&c.wire) {
-                seq.push((self.wires[c.wire].net, c.width / 2.0));
+                seq.push((self.who(b, c.wire), c.width / 2.0));
             }
         }
         if let Some(n) = ins.filter(|n| n.gap >= crossings.len()) {
-            seq.push((n.net, n.half));
+            seq.push((n.who, n.half));
         }
         if seq.is_empty() {
             return e.len;
         }
         let n = seq.len();
-        let spacing: Vec<f64> = seq.windows(2).map(|w| b.wire_spacing(w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+        let spacing: Vec<f64> = seq.windows(2).map(|w| b.wire_spacing(w[0].0.net, w[0].1, w[1].0.net, w[1].1)).collect();
         let (pa, pb) = (t.verts[e.a].p, t.verts[e.b].p);
         let dir = (pb - pa) * (1.0 / e.len);
         // how many wires nest inside one another at most
@@ -348,14 +373,14 @@ impl Sketch {
         // the copper of either end every wire keeps its distance from: (end, vertex, wire,
         // along the edge from that end, off its line, radius)
         let mut near: Vec<(usize, usize, usize, f64, f64, f64)> = Vec::new();
-        for (k, &(net, half)) in seq.iter().enumerate() {
-            let sur = self.space.surround(b, t, layer, edge, WireKind { net, half }, depth);
+        for (k, &(who, half)) in seq.iter().enumerate() {
+            let sur = self.space.surround(b, t, layer, edge, WireKind { who, half }, depth);
             if sur.blocked {
                 return -e.len;
             }
             // the vias glued to an end: an end itself, or through the lumps glued to it or
             // other such vias
-            let margin: Vec<f64> = vias.iter().map(|&v| self.vertex_margin(b, t, v, net, half, assume)).collect();
+            let margin: Vec<f64> = vias.iter().map(|&v| self.vertex_margin(b, t, v, who, half, assume)).collect();
             let mut via_end: Vec<Option<usize>> = vias.iter().map(|&v| sur.lumps.iter().find(|x| x.0 == Lump::Point(v)).map(|x| x.2)).collect();
             let glued = |i: usize, other: Lump, mo: f64| (margin[i] > 0.0 || mo > 0.0) && self.space.gap(t, Lump::Point(vias[i]), other) < margin[i] + mo;
             let mut changed = true;
@@ -409,14 +434,14 @@ impl Sketch {
         far.iter().map(|f| e.len - f[0] - f[1]).fold(f64::INFINITY, f64::min)
     }
 
-    /// Whether a wire of `net` fits through an edge at all, with every via and wire gone.
-    pub fn passable(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, net: usize, half: f64) -> bool {
-        let key = (layer, edge, net, half.to_bits());
+    /// Whether a wire fits through an edge at all, with every via and wire gone.
+    pub fn passable(&self, b: &Board, t: &LayerTri, layer: usize, edge: usize, who: Who, half: f64) -> bool {
+        let key = (layer, edge, Self::who_in(b, who, &self.near_edge(t, edge, self.space.reach(0))), half.to_bits());
         if let Some(&p) = self.passes.lock().get(&key) {
             return p;
         }
         let gone: Vec<usize> = self.edges[layer][edge].crossings.iter().map(|c| c.wire).collect();
-        let p = self.room(b, t, layer, edge, Some(&Insert { gap: 0, net, half }), &Assume { gone: &gone, no_vias: true, ..Default::default() }) >= 0.0;
+        let p = self.room(b, t, layer, edge, Some(&Insert { gap: 0, who, half }), &Assume { gone: &gone, no_vias: true, ..Default::default() }) >= 0.0;
         self.passes.lock().insert(key, p);
         p
     }
@@ -871,7 +896,6 @@ impl Sketch {
         // (rooms near where it was do not see it go: all are computed again)
         self.rooms.get_mut().clear();
         self.passes.get_mut().retain(|k, _| k.0 != layer || !edges.contains(&k.1));
-        self.space.forget(layer, edges);
         for &e in edges {
             self.edge_version[layer][e] += 1;
         }
@@ -1119,7 +1143,7 @@ impl Sketch {
             let corner = t.verts[v].p;
             let (first, last) = (sep[0], sep[sep.len() - 1]);
             let mut need = b.wire_via_margin(self.wires[first.1].net, first.2, Some(net), self.via_radius).unwrap_or(0.0);
-            need += self.vertex_margin(b, t, v, self.wires[last.1].net, last.2, &Assume::default());
+            need += self.vertex_margin(b, t, v, self.who(b, last.1), last.2, &Assume::default());
             for w in sep.windows(2) {
                 need += b.wire_spacing(self.wires[w[0].1].net, w[0].2, self.wires[w[1].1].net, w[1].2);
             }

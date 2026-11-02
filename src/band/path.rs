@@ -2,6 +2,7 @@
 //! disks of copper (the funnel algorithm on a sampled sleeve), as tangents and arcs.
 
 use super::*;
+use crate::geom::funnel;
 
 /// angular step of the sampled arcs
 const ARC_STEP: f64 = 0.15;
@@ -15,6 +16,12 @@ const WRONG_TURN: f64 = 1.5 * PI;
 const SLEEVE_ANGLE: f64 = 0.1;
 
 const SLEEVE_STEP: f64 = 0.05;
+
+/// Rounding: a band squeezed between disks on its two sides that overlap by at most this
+/// passes between them (wires packed as tightly as the rules let them leave exactly their
+/// room, between neighbours laid before them), and a cut into a disk this shallow is none.
+/// With the sampling of laid wires (`wire_step`) well within `MARGIN`.
+const ROUNDING: f64 = crate::board::MARGIN / 4.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Side {
@@ -55,7 +62,7 @@ fn right(d: V) -> V {
 }
 
 /// Direction of the common tangent leaving disk a towards disk b, each passed on its side;
-/// None when there is none (the disks overlap that way).
+/// None when there is none (the disks overlap that way by more than `ROUNDING`).
 fn tangent(a: &Disk, b: &Disk) -> Option<V> {
     let d = b.c - a.c;
     let l = d.len();
@@ -63,65 +70,11 @@ fn tangent(a: &Disk, b: &Disk) -> Option<V> {
         return None;
     }
     let k = (a.sigma() - b.sigma()) / l;
-    if k.abs() > 1.0 {
+    if k.abs() > 1.0 + ROUNDING / l {
         return None;
     }
-    let alpha = d.angle() + k.asin();
+    let alpha = d.angle() + k.clamp(-1.0, 1.0).asin();
     Some(V { x: alpha.cos(), y: alpha.sin() })
-}
-
-/// The bend points of the shortest path through the portals (pairs of point indices, left
-/// and right; the first and the last a single point): the funnel algorithm.
-fn funnel(pts: &[V], portals: &[(usize, usize)]) -> Vec<usize> {
-    let same = |a: usize, b: usize| pts[a].dist(pts[b]) < 1e-12;
-    let dir = |a: usize, b: usize| pts[b] - pts[a];
-    // the turn from a to b round c, with points in one line (to rounding) counted as none
-    let turn = |c: usize, a: usize, b: usize| {
-        let (u, w) = (dir(c, a), dir(c, b));
-        let x = u.cross(w);
-        if x.abs() <= 1e-9 * u.len() * w.len() { 0.0 } else { x }
-    };
-    let start = portals[0].0;
-    let mut path = vec![start];
-    let (mut apex, mut left, mut right) = (start, start, start);
-    let (mut left_i, mut right_i) = (0, 0);
-    let mut i = 1;
-    while i < portals.len() {
-        let (l, r) = portals[i];
-        // the right side: tighten, or the left tip becomes a bend when it is crossed
-        if same(apex, right) || turn(apex, right, r) >= 0.0 {
-            if same(apex, right) || turn(apex, left, r) < 0.0 {
-                right = r;
-                right_i = i;
-            } else {
-                path.push(left);
-                apex = left;
-                right = apex;
-                right_i = left_i;
-                i = left_i + 1;
-                continue;
-            }
-        }
-        if same(apex, left) || turn(apex, left, l) <= 0.0 {
-            if same(apex, left) || turn(apex, right, l) > 0.0 {
-                left = l;
-                left_i = i;
-            } else {
-                path.push(right);
-                apex = right;
-                left = apex;
-                left_i = right_i;
-                i = right_i + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    let end = portals[portals.len() - 1].0;
-    if !same(*path.last().unwrap(), end) {
-        path.push(end);
-    }
-    path
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,12 +130,12 @@ fn trace(bends: &[Disk]) -> (Vec<Prim>, Vec<V>) {
     let mut arrive: Option<V> = None;
     for w in bends.windows(2) {
         let (pa, pb) = match tangent(&w[0], &w[1]) {
+            // squeezed between overlapping disks (within `ROUNDING`): through the middle
+            Some(d) if (w[1].touch(d) - w[0].touch(d)).dot(d) < 0.0 => {
+                let m = (w[0].touch(d) + w[1].touch(d)) * 0.5;
+                (m, m)
+            }
             Some(d) => (w[0].touch(d), w[1].touch(d)),
-            // an end point (fixed, radius 0; the only bends of radius 0 left) inside the disk
-            // next to it: the path leaves that disk the shortest way, radially (how far it
-            // keeps from the copper there is measured when the result is verified)
-            None if w[0].r == 0.0 && w[1].r > 0.0 => (w[0].c, w[1].c + (w[0].c - w[1].c).norm() * w[1].r),
-            None if w[1].r == 0.0 && w[0].r > 0.0 => (w[0].c + (w[1].c - w[0].c).norm() * w[0].r, w[1].c),
             None => {
                 pinched.push((w[0].c + w[1].c) * 0.5);
                 (w[0].c, w[1].c)
@@ -210,9 +163,15 @@ struct Bend {
 
 /// The band from `start` to `end` through portals given as their two sides (vertex, disk),
 /// with `pokers` (position among the portals, vertex, disk) the copper reaching into the
-/// corridor between them: its bends, its path and where its tangents were pinched (see
-/// `solve_piece`).
-pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: &[(usize, usize, Disk)]) -> (Vec<Disk>, Vec<Prim>, Vec<V>) {
+/// corridor between them: its bends (vertex or id, disk), its path and where its tangents
+/// were pinched (see `solve_piece`).
+pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: &[(usize, usize, Disk)]) -> (Vec<(usize, Disk)>, Vec<Prim>, Vec<V>) {
+    // a band pinned at its ends passes copper no closer than its ends lie to it: no disk
+    // reaches over them (an end inside one: a pad at the clearance limit, or spreading's extra
+    // where there is no room for it; how far the wire keeps is measured when it is verified)
+    let clip = |d: Disk| Disk { r: d.r.min(d.c.dist(start)).min(d.c.dist(end)), ..d };
+    let sides: Vec<[(usize, Disk); 2]> = sides.iter().map(|p| p.map(|(v, d)| (v, clip(d)))).collect();
+    let pokers: Vec<(usize, usize, Disk)> = pokers.iter().map(|&(k, v, d)| (k, v, clip(d))).collect();
     let n = sides.len();
     let at_portal = |k: usize, s: usize| Bend { portal: k, vertex: sides[k - 1][s].0, disk: sides[k - 1][s].1 };
     let point = |portal: usize, p: V| Bend { portal, vertex: usize::MAX, disk: Disk::point(p) };
@@ -306,12 +265,14 @@ pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: 
     pts.push(end);
     ids.push(point(n + 1, end));
     portals.push((pts.len() - 1, pts.len() - 1));
+    // several points of one copper, or disks round one centre (copper and a laid wire running
+    // through it, as a wire through a via of its net), are one bend, at the largest distance
+    let same = |a: &Bend, b: &Bend| a.disk.side == b.disk.side && ((a.vertex == b.vertex && b.vertex != usize::MAX) || (a.disk.r > 0.0 && b.disk.r > 0.0 && a.disk.c.dist(b.disk.c) < 1e-12));
     let mut bends: Vec<Bend> = Vec::new();
     for i in funnel(&pts, &portals) {
         let b = ids[i];
-        // several points of one copper are one bend, at its largest distance
         match bends.last_mut() {
-            Some(l) if l.vertex == b.vertex && l.disk.side == b.disk.side && b.vertex != usize::MAX => {
+            Some(l) if same(l, &b) => {
                 if b.disk.r > l.disk.r {
                     l.disk = b.disk;
                 }
@@ -336,7 +297,7 @@ pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: 
                 continue;
             }
             let (d, j) = piece.windows(2).enumerate().map(|(j, w)| (point_seg_dist(b.disk.c, w[0], w[1]), j)).fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a });
-            if r - d > 1e-7 && worst.as_ref().is_none_or(|w| r - d > w.0) {
+            if r - d > ROUNDING / 2.0 && worst.as_ref().is_none_or(|w| r - d > w.0) {
                 worst = Some((r - d, *b, j));
             }
         }
@@ -364,6 +325,12 @@ pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: 
         let lone = || (0..tans.len()).filter(|&i| tans[i].is_none()).flat_map(|i| [i, i + 1]).find(|&j| j > 0 && j + 1 < bends.len() && disks[j].r == 0.0);
         if let Some(i) = wrong.or_else(lone) {
             bends.remove(i);
+            // the bends it was between may be one copper
+            if same(&bends[i - 1], &bends[i]) {
+                let r = bends[i].disk.r.max(bends[i - 1].disk.r);
+                bends.remove(i);
+                bends[i - 1].disk.r = r;
+            }
             continue;
         }
         // the deepest cut into copper by a tangent or an arc: (depth, new bend, where); a piece
@@ -400,10 +367,17 @@ pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: 
             }
         }
         let Some((_, b, at)) = worst else { break };
+        // a disk round the centre of a bend next to it is that bend, at the larger distance
+        if let Some(j) = [at - 1, at].into_iter().find(|&j| bends[j].vertex != b.vertex && same(&bends[j], &b)) {
+            if b.disk.r > bends[j].disk.r {
+                bends[j].disk = b.disk;
+                continue;
+            }
+        }
         // a vertex next to its own bend is that bend: the cut stays (the corridor is too
         // narrow there), nothing more to add; a cut that a bend answered before and that came
         // back (the bend was dropped as a wrong turn) does not settle either
-        if [at - 1, at].iter().any(|&j| bends[j].disk.side == b.disk.side && bends[j].vertex == b.vertex) || !answered.insert((b.vertex, b.disk.side == Side::Left)) {
+        if [at - 1, at].iter().any(|&j| same(&bends[j], &b)) || !answered.insert((b.vertex, b.disk.side == Side::Left)) {
             break;
         }
         // keep the portal order; bends out of it already mean the corridor is too narrow
@@ -417,7 +391,7 @@ pub(super) fn band_path(start: V, end: V, sides: &[[(usize, Disk); 2]], pokers: 
     let disks: Vec<Disk> = bends.iter().map(|b| b.disk).collect();
     let (prims, mut pinched) = trace(&disks);
     pinched.extend(jammed);
-    (disks, prims, pinched)
+    (bends.iter().map(|b| (b.vertex, b.disk)).collect(), prims, pinched)
 }
 
 #[cfg(test)]
@@ -495,6 +469,29 @@ mod tests {
         assert!(worst > -1e-9, "worst {}", worst);
     }
 
+    /// An S between a left and a right disk that overlap by less than the rounding (wires packed
+    /// as tightly as the rules allow, laid beside each other): the band passes between them.
+    #[test]
+    fn squeezed_within_rounding() {
+        let r = 0.3;
+        let d = 2.0 * r - ROUNDING / 2.0;
+        let sides = [[(1, disk(0.0, 0.0, r, Side::Left)), (2, disk(0.0, -3.0, r, Side::Right))], [(3, disk(d, 3.0, r, Side::Left)), (4, disk(d, 0.0, r, Side::Right))]];
+        let (bends, _, pinched) = band_path(v(-1.0, -1.0), v(d + 1.0, 1.0), &sides, &[]);
+        assert!(pinched.is_empty() && bends.len() == 4, "bends {:?} pinched {:?}", bends, pinched);
+    }
+
+    /// Copper and a larger disk round its centre on the same side (a laid wire running through
+    /// a via of its net): one bend at the larger distance, not a pinch.
+    #[test]
+    fn concentric_disks() {
+        let sides: Vec<[(usize, Disk); 2]> = (1..4).map(|k| [(1, disk(1.0, 0.5, 0.3, Side::Left)), (10 + k, disk(k as f64 * 0.5, -2.0, 0.2, Side::Right))]).collect();
+        let pokers = [(2, usize::MAX - 1, disk(1.0, 0.5, 0.6, Side::Left))];
+        let (bends, prims, pinched) = band_path(v(0.0, 0.0), v(2.0, 0.0), &sides, &pokers);
+        let pts: Vec<V> = prims.iter().flat_map(|p| p.samples()).collect();
+        let least = pts.windows(2).map(|w| point_seg_dist(v(1.0, 0.5), w[0], w[1])).fold(f64::INFINITY, f64::min);
+        assert!(pinched.is_empty() && bends.len() == 3 && least > 0.6 - 0.01, "bends {:?} least {}", bends, least);
+    }
+
     /// A wire leaving a pad, passing a via of its own net (radius 0) and entering the gap
     /// between the two pads of a capacitor (taken from the picocart board, y up).
     #[test]
@@ -513,7 +510,7 @@ mod tests {
         let ids = |x: f64, y: f64| ((x * 1000.0).round() as usize) * 100_000 + (y * 1000.0).round() as usize;
         let sides: Vec<[(usize, Disk); 2]> = rows.iter().map(|&(lx, ly, lr, rx, ry, rr)| [(ids(lx, ly), d(lx, ly, lr, Side::Left)), (ids(rx, ry), d(rx, ry, rr, Side::Right))]).collect();
         let (bends, _, _) = band_path(v(75.750, -74.713), v(78.0, -73.0), &sides, &[]);
-        let names: Vec<(f64, f64)> = bends.iter().map(|b| (b.c.x, -b.c.y)).collect();
+        let names: Vec<(f64, f64)> = bends.iter().map(|(_, b)| (b.c.x, -b.c.y)).collect();
         assert!(!names.contains(&(78.550, 73.980)), "{:?}", names);
     }
 }

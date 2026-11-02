@@ -1,0 +1,77 @@
+(pcb connector
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property
+        (index 0)
+      )
+    )
+    (layer B.Cu
+      (type signal)
+      (property
+        (index 1)
+      )
+    )
+    (boundary
+      (path pcb 0  0 0  12000 0  12000 -6000  0 -6000  0 0)
+    )
+    (via "Via[0-1]_700:350_um")
+    (rule
+      (width 200)
+      (clearance 200)
+      (clearance 100 (type smd_wire))
+      (clearance 300 (type wire_area))
+    )
+  )
+  (placement
+    (component tag
+      (place J1 6000 -3000 front 0)
+    )
+    (component one
+      (place L1 2000 -3000 front 0)
+      (place R1 10000 -3000 front 0)
+    )
+  )
+  (library
+    (image tag
+      (pin Round[T]Pad_800_um_clearance_150 1 0 -635)
+      (pin Round[T]Pad_800_um 2 0 635)
+    )
+    (image one
+      (pin Rect[T]Pad_600x600_um 1 0 0)
+    )
+    (padstack Round[T]Pad_800_um
+      (shape (circle F.Cu 800))
+      (attach off)
+    )
+    (padstack Round[T]Pad_800_um_clearance_150
+      (shape (circle F.Cu 800))
+      (attach off)
+      (rule (clearance 150))
+    )
+    (padstack Rect[T]Pad_600x600_um
+      (shape (rect F.Cu -300 -300 300 300))
+      (attach off)
+    )
+    (padstack "Via[0-1]_700:350_um"
+      (shape (circle F.Cu 700))
+      (shape (circle B.Cu 700))
+      (attach off)
+    )
+  )
+  (network
+    (net S
+      (pins L1-1 R1-1)
+    )
+    (net A
+      (pins J1-1)
+    )
+    (net B
+      (pins J1-2)
+    )
+  )
+  (wiring
+  )
+)

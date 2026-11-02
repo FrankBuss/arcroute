@@ -3,7 +3,9 @@
 //! and so on. An object takes its value from its class: the typed clearance for the pair if
 //! the class has one, else the class's default, else the design's typed clearance, else the
 //! design's default. Two objects keep the larger of their two values (the stricter rule
-//! wins). Objects without a net (keepouts, the board outline) use the design's rules.
+//! wins). Objects without a net (keepouts, the board outline) use the design's rules. A pad
+//! whose padstack has a rule of its own takes its value from that rule, and is a type no typed
+//! rule names: the other object keeps its class's default (`Board::obstacle_clearance`).
 
 use crate::dsn;
 
@@ -16,6 +18,8 @@ pub enum Obj {
     Wire,
     Area,
 }
+
+const OBJS: [Obj; 5] = [Obj::Smd, Obj::Pin, Obj::Via, Obj::Wire, Obj::Area];
 
 impl Obj {
     fn parse(s: &str) -> Option<Obj> {
@@ -67,30 +71,56 @@ impl RuleSet {
 
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
-    pub design: RuleSet,
-    pub classes: Vec<RuleSet>,
+    /// per class (the last: no net), the clearance an object of each type asks for against
+    /// one of each type, and against one no typed rule names
+    sides: Vec<([[f64; 5]; 5], f64)>,
+    max: f64,
+    min: f64,
 }
 
 impl Rules {
+    /// The rules of the design, of every class, and the clearances of padstack rules (see
+    /// `Board::obstacle_clearance`).
+    pub fn new(design: &RuleSet, classes: &[RuleSet], pads: &[f64]) -> Rules {
+        let resolve = |c: Option<&RuleSet>| {
+            let side = |own: Obj, other: Obj| c.and_then(|r| r.typed(own, other)).or(c.and_then(|r| r.default)).or(design.typed(own, other)).or(design.default).unwrap_or(0.0);
+            (OBJS.map(|own| OBJS.map(|other| side(own, other))), c.and_then(|r| r.default).or(design.default).unwrap_or(0.0))
+        };
+        let sides = classes.iter().map(Some).chain([None]).map(resolve).collect();
+        let all = || std::iter::once(design).chain(classes).flat_map(|r| r.default.into_iter().chain(r.typed.iter().map(|e| e.1))).chain(pads.iter().copied());
+        let max = all().fold(0.0, f64::max);
+        Rules { sides, max, min: all().fold(f64::INFINITY, f64::min).min(max) }
+    }
+
+    fn of(&self, class: Option<usize>) -> &([[f64; 5]; 5], f64) {
+        class.and_then(|c| self.sides.get(c)).unwrap_or_else(|| self.sides.last().expect("the rules of no net"))
+    }
+
     /// The clearance an object of class `class` (None: no net) asks for against an object
     /// of type `other`, being itself of type `own`.
-    fn one(&self, class: Option<usize>, own: Obj, other: Obj) -> f64 {
-        let c = class.and_then(|c| self.classes.get(c));
-        c.and_then(|r| r.typed(own, other))
-            .or(c.and_then(|r| r.default))
-            .or(self.design.typed(own, other))
-            .or(self.design.default)
-            .unwrap_or(0.0)
+    pub fn side(&self, class: Option<usize>, own: Obj, other: Obj) -> f64 {
+        self.of(class).0[own as usize][other as usize]
+    }
+
+    /// The clearance an object of class `class` asks for against an object no typed rule
+    /// names: its class's default, else the design's.
+    pub fn untyped(&self, class: Option<usize>) -> f64 {
+        self.of(class).1
     }
 
     /// The largest clearance any rule asks for.
     pub fn max_clearance(&self) -> f64 {
-        std::iter::once(&self.design).chain(&self.classes).flat_map(|r| r.default.into_iter().chain(r.typed.iter().map(|e| e.1))).fold(0.0, f64::max)
+        self.max
+    }
+
+    /// The smallest clearance any rule asks for.
+    pub fn min_clearance(&self) -> f64 {
+        self.min
     }
 
     /// Clearance between two objects (copper outline to copper outline).
     pub fn clearance(&self, class_a: Option<usize>, a: Obj, class_b: Option<usize>, b: Obj) -> f64 {
-        self.one(class_a, a, b).max(self.one(class_b, b, a))
+        self.side(class_a, a, b).max(self.side(class_b, b, a))
     }
 }
 
@@ -104,13 +134,11 @@ mod tests {
 
     #[test]
     fn stricter_rule_wins() {
-        let r = Rules {
-            design: RuleSet::from_dsn(&rule(&[(0.2, &[]), (0.05, &["smd_smd"])])),
-            classes: vec![
-                RuleSet::from_dsn(&rule(&[(0.15, &[]), (0.127, &["wire_wire", "smd_wire"])])),
-                RuleSet::from_dsn(&rule(&[(0.13, &[])])),
-            ],
-        };
+        let r = Rules::new(
+            &RuleSet::from_dsn(&rule(&[(0.2, &[]), (0.05, &["smd_smd"])])),
+            &[RuleSet::from_dsn(&rule(&[(0.15, &[]), (0.127, &["wire_wire", "smd_wire"])])), RuleSet::from_dsn(&rule(&[(0.13, &[])]))],
+            &[],
+        );
         // typed class value
         assert_eq!(r.clearance(Some(0), Obj::Wire, Some(0), Obj::Wire), 0.127);
         assert_eq!(r.clearance(Some(0), Obj::Wire, Some(0), Obj::Smd), 0.127);

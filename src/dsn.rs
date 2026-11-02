@@ -74,6 +74,8 @@ pub struct Plane {
 pub struct Padstack {
     pub shapes: Vec<Shape>,
     pub attach: bool,
+    /// the clearance of its own rule, if it has one
+    pub clearance: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -387,7 +389,8 @@ pub fn load(text: &str) -> Result<Dsn> {
                 shapes.push(cx.inner_shape(sh)?);
             }
             let attach = ps.find("attach").and_then(|a| a.arg(0).ok()).map(|v| v == "on").unwrap_or(false);
-            padstacks.insert(pname, Padstack { shapes, attach });
+            let clearance = ps.find("rule").map(|r| cx.rule(r)).transpose()?.and_then(|r| r.default_clearance());
+            padstacks.insert(pname, Padstack { shapes, attach, clearance });
         }
     }
 
@@ -433,7 +436,7 @@ pub fn load(text: &str) -> Result<Dsn> {
                     }
                     // routed wiring of other shapes is replaced anyway; fixed wiring would be an
                     // obstacle the router does not know
-                    Some(h) if kind != WireKind::Route => eprintln!("fixed wiring ({} ...) of net {} not supported, ignored", h, net),
+                    Some(h @ ("polyline_path" | "polygon" | "rect" | "circle" | "qarc")) if kind != WireKind::Route => eprintln!("fixed wiring ({} ...) of net {} not supported, ignored", h, net),
                     _ => {}
                 }
             }

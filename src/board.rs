@@ -35,14 +35,46 @@ pub struct Pad {
     /// where wires attach: the point of the pad nearest its centre at which a wire of the
     /// neck width keeps its clearance from all other copper
     pub anchor: V,
+    /// the first pad of its copper: the pads of its net joined with it in copper (overlapping,
+    /// or through the fixed wiring) are one copper with it
+    pub joined: usize,
+    /// the clearance of its padstack's own rule, if it has one
+    pub clearance: Option<f64>,
+    /// the box round that copper
+    pub joined_box: (V, V),
+}
+
+/// A wire end at no pad (at a via or a branch node).
+pub const NO_PAD: usize = usize::MAX;
+
+/// A wire as copper sees it: its net and the copper of the pads it ends at (`Pad::joined`, or
+/// `NO_PAD`). It may touch the copper of its net except the pads it does not end at: it keeps
+/// its clearance from those as from other copper, since copper between it and such a pad
+/// would join pads it does not connect (a solder bridge in reflow); so it also leaves its own
+/// pads straight, between their neighbours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Who {
+    pub net: usize,
+    pub ends: [usize; 2],
+}
+
+impl Default for Who {
+    fn default() -> Who {
+        Who { net: 0, ends: [NO_PAD; 2] }
+    }
 }
 
 /// how far from a pad's outline a wire leaving it keeps the pad's neck width (mm)
 const NECK_REACH: f64 = 0.4;
 
-/// Two wires may leave one pad only on opposite sides: the cosine of the angle between their
-/// directions is below this (about 155 degrees apart).
-pub const OPPOSITE: f64 = -0.9;
+/// Whether two wires leaving one pad in directions a and b (the outward normals of the sides
+/// they cross) run side by side: less than a right angle apart, so the copper between them
+/// would form an acute wedge. Wires of a rectangular pad may leave through any two different
+/// sides; past that, the router branches off the wire already there (rubber band length
+/// decides which). The tolerance takes sides at exactly a right angle as apart.
+pub fn side_by_side(a: V, b: V) -> bool {
+    a.dot(b) > 1e-6
+}
 
 impl Pad {
     pub fn name(&self) -> String {
@@ -60,7 +92,11 @@ impl Pad {
 
     /// Whether a wire leaving this pad is still necked at p, reaching `slack` further.
     pub fn necked_at(&self, p: V, slack: f64) -> bool {
-        self.shapes.first().map(|(_, poly)| poly.dist(p) < NECK_REACH + slack).unwrap_or(false)
+        let (r, (lo, hi)) = (NECK_REACH + slack, self.joined_box);
+        if p.x < lo.x - r || p.y < lo.y - r || p.x > hi.x + r || p.y > hi.y + r {
+            return false;
+        }
+        self.shapes.first().map(|(_, poly)| poly.dist(p) < r).unwrap_or(false)
     }
 }
 
@@ -195,6 +231,25 @@ impl Board {
         self.rules.clearance(class(na), a, class(nb), b)
     }
 
+    /// Clearance between an object of net `net` (None: any class) and type `obj` and obstacle
+    /// `oi`: the larger of what the two ask for. A pad whose padstack has a rule of its own asks
+    /// for that, and no typed rule names it: the object keeps its class's default from it.
+    pub fn obstacle_clearance(&self, net: Option<usize>, obj: Obj, oi: usize) -> f64 {
+        let o = &self.obstacles[oi];
+        let kind = self.obstacle_obj(oi);
+        let class = |n: Option<usize>| n.map(|n| self.nets[n].class);
+        let own_rule = match o.kind {
+            ObstacleKind::Pad(p) => self.pads[p].clearance,
+            _ => None,
+        };
+        let ours = |c: Option<usize>| if own_rule.is_some() { self.rules.untyped(c) } else { self.rules.side(c, obj, kind) };
+        let ours = match net {
+            Some(_) => ours(class(net)),
+            None => (0..self.classes.len()).map(|c| ours(Some(c))).fold(0.0, f64::max),
+        };
+        ours.max(own_rule.unwrap_or_else(|| self.rules.side(class(o.net), kind, obj)))
+    }
+
     /// The rule type of an obstacle.
     pub fn obstacle_obj(&self, oi: usize) -> Obj {
         match self.obstacles[oi].kind {
@@ -206,26 +261,46 @@ impl Board {
         }
     }
 
-    /// Whether an obstacle is copper of the given net (a wire may touch it).
+    /// Whether an obstacle is copper of the given net (a via may overlap it).
     pub fn own_copper(&self, oi: usize, net: usize) -> bool {
         let o = &self.obstacles[oi];
         o.net == Some(net) && matches!(o.kind, ObstacleKind::Pad(_) | ObstacleKind::Wire(_) | ObstacleKind::Via(_))
     }
 
-    /// Centre-line distance a wire of `net`, `half` its width wide on either side, keeps from
-    /// the outline of obstacle `oi`; None where it may touch it (its own copper, a keepout of
-    /// vias only).
-    pub fn wire_margin(&self, net: usize, half: f64, oi: usize) -> Option<f64> {
-        if self.own_copper(oi, net) || self.obstacles[oi].kind == ObstacleKind::ViaKeepout {
-            return None;
-        }
-        Some(self.clearance(Some(net), Obj::Wire, self.obstacles[oi].net, self.obstacle_obj(oi)) + half + MARGIN)
+    /// Whether a wire may touch an obstacle: copper of its net, but of the pads only those it
+    /// ends at (see `Who`).
+    pub fn touches(&self, oi: usize, who: Who) -> bool {
+        let o = &self.obstacles[oi];
+        o.net == Some(who.net)
+            && match o.kind {
+                ObstacleKind::Pad(p) => who.ends.contains(&self.pads[p].joined),
+                ObstacleKind::Wire(_) | ObstacleKind::Via(_) => true,
+                _ => false,
+            }
     }
 
-    /// Centre distance a wire keeps from an obstacle it is not connected to, of its own net too
-    /// (a pad of its net it does not end at).
-    pub fn wire_apart_margin(&self, net: usize, half: f64, oi: usize) -> f64 {
-        self.clearance(Some(net), Obj::Wire, self.obstacles[oi].net, self.obstacle_obj(oi)) + half + MARGIN
+    /// A wire of `net` ending at the given pads (or `NO_PAD`).
+    pub fn who(&self, net: usize, ends: [usize; 2]) -> Who {
+        Who { net, ends: ends.map(|p| if p == NO_PAD { NO_PAD } else { self.pads[p].joined }) }
+    }
+
+    /// The wire as copper within the box lo..hi sees it: its end pads outside the box are no
+    /// different from none (what the room and the space cache are keyed by).
+    pub fn who_within(&self, who: Who, lo: V, hi: V) -> Who {
+        let inside = |p: usize| {
+            let (a, c) = self.pads[p].joined_box;
+            a.x <= hi.x && c.x >= lo.x && a.y <= hi.y && c.y >= lo.y
+        };
+        Who { net: who.net, ends: who.ends.map(|p| if p != NO_PAD && inside(p) { p } else { NO_PAD }) }
+    }
+
+    /// Centre-line distance a wire, `half` its width wide on either side, keeps from the
+    /// outline of obstacle `oi`; None where it may touch it (`touches`, a keepout of vias only).
+    pub fn wire_margin(&self, who: Who, half: f64, oi: usize) -> Option<f64> {
+        if self.touches(oi, who) || self.obstacles[oi].kind == ObstacleKind::ViaKeepout {
+            return None;
+        }
+        Some(self.obstacle_clearance(Some(who.net), Obj::Wire, oi) + half + MARGIN)
     }
 
     /// Centre distance a wire keeps from a via of another net (None for its own net).
@@ -256,12 +331,7 @@ impl Board {
         if net.is_some_and(|n| self.own_copper(oi, n)) || o.kind == ObstacleKind::WireKeepout {
             return None;
         }
-        let other = self.obstacle_obj(oi);
-        let c = match net {
-            Some(n) => self.clearance(Some(n), Obj::Via, o.net, other),
-            None => (0..self.classes.len()).map(|c| self.rules.clearance(Some(c), Obj::Via, o.net.map(|n| self.nets[n].class), other)).fold(0.0, f64::max),
-        };
-        Some(c + radius + MARGIN)
+        Some(self.obstacle_clearance(net, Obj::Via, oi) + radius + MARGIN)
     }
 
     /// Distance a via keeps from the board outline (any class).
@@ -276,9 +346,61 @@ impl Board {
         c + 2.0 * radius + MARGIN
     }
 
+    /// The pads of one net joined in copper, directly or through the fixed wiring of the net
+    /// (wires and vias the router keeps), are one copper (`Pad::joined`).
+    fn join_pads(&mut self) {
+        // pads first, then the fixed copper
+        let fixed: Vec<usize> = (0..self.obstacles.len()).filter(|&oi| matches!(self.obstacles[oi].kind, ObstacleKind::Wire(_) | ObstacleKind::Via(_)) && self.obstacles[oi].net.is_some()).collect();
+        let n = self.pads.len();
+        let mut first: Vec<usize> = (0..n + fixed.len()).collect();
+        fn root(first: &mut [usize], mut p: usize) -> usize {
+            while first[p] != p {
+                first[p] = first[first[p]];
+                p = first[p];
+            }
+            p
+        }
+        // every item as (net, its copper per layer: None on all layers)
+        type Copper<'a> = (Option<usize>, Vec<(Option<LayerId>, &'a Poly)>);
+        let items: Vec<Copper> = self
+            .pads
+            .iter()
+            .map(|p| (p.net, p.shapes.iter().map(|(l, q)| (Some(*l), q)).collect()))
+            .chain(fixed.iter().map(|&oi| (self.obstacles[oi].net, vec![(self.obstacles[oi].layer, &self.obstacles[oi].poly)])))
+            .collect();
+        let boxes: Vec<(V, V)> = items.iter().map(|(_, cu)| crate::geom::bbox(&cu.iter().flat_map(|(_, q)| q.pts.iter().copied()).collect::<Vec<V>>())).collect();
+        let touch = |a: &Poly, b: &Poly| a.edges().any(|(p, q)| b.seg_dist(p, q) <= 0.0) || b.edges().any(|(p, q)| a.seg_dist(p, q) <= 0.0);
+        for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                let ((ni, ci), (nj, cj)) = (&items[i], &items[j]);
+                let (a, b) = (boxes[i], boxes[j]);
+                if ni.is_none() || ni != nj || a.0.x > b.1.x || b.0.x > a.1.x || a.0.y > b.1.y || b.0.y > a.1.y {
+                    continue;
+                }
+                let shared = |l: Option<LayerId>, m: Option<LayerId>| l.is_none() || m.is_none() || l == m;
+                if ci.iter().any(|(l, qi)| cj.iter().any(|(m, qj)| shared(*l, *m) && touch(qi, qj))) {
+                    let (ri, rj) = (root(&mut first, i), root(&mut first, j));
+                    first[ri.max(rj)] = ri.min(rj);
+                }
+            }
+        }
+        // a pad is joined with the first pad of its copper (the root: the least item, and the
+        // pads come first); the box is of that copper's pads
+        let joined: Vec<usize> = (0..n).map(|p| root(&mut first, p)).collect();
+        let mut group_box = boxes[..n].to_vec();
+        for p in 0..n {
+            let (b, g) = (boxes[p], &mut group_box[joined[p]]);
+            *g = (V { x: g.0.x.min(b.0.x), y: g.0.y.min(b.0.y) }, V { x: g.1.x.max(b.1.x), y: g.1.y.max(b.1.y) });
+        }
+        for (p, pad) in self.pads.iter_mut().enumerate() {
+            pad.joined = joined[p];
+            pad.joined_box = group_box[joined[p]];
+        }
+    }
+
     /// Neck widths: the widest wire that leaves a pad straight from its centre and keeps its
-    /// clearance from the other nets' pads beside it and from wires as wide leaving them
-    /// (never below the narrowest class width).
+    /// clearance from the other pads beside it (of its net too, see `Who`) and from wires as
+    /// wide leaving them (never below the narrowest class width).
     fn necks(&mut self) {
         let narrowest = self.classes.iter().map(|c| c.width).fold(f64::INFINITY, f64::min);
         let pad_obs: Vec<usize> = (0..self.obstacles.len()).filter(|&oi| matches!(self.obstacles[oi].kind, ObstacleKind::Pad(_)) && self.obstacles[oi].layer.is_some()).collect();
@@ -305,7 +427,7 @@ impl Board {
                     continue;
                 }
                 // (none for the pad's own copper)
-                let Some(m) = self.wire_margin(net, 0.0, ob.obstacle) else { continue };
+                let Some(m) = self.wire_margin(self.who(net, [pi, NO_PAD]), 0.0, ob.obstacle) else { continue };
                 // the other pad is sampled copper: its samples' disks must fit (see tri::covering),
                 // with room to spare for rounding
                 neck = neck.min(2.0 * (crate::tri::covered(o.poly.dist(p.center)) - m - MARGIN));
@@ -339,7 +461,7 @@ impl Board {
             // margin, with room to spare for rounding (none for the pad's own copper)
             let near: Vec<(usize, f64)> = (0..self.obstacles.len())
                 .filter(|&oi| self.obstacles[oi].layer.is_none_or(|l| layers.contains(&l)))
-                .filter_map(|oi| self.wire_margin(net, half, oi).map(|m| (oi, m + MARGIN)))
+                .filter_map(|oi| self.wire_margin(self.who(net, [pi, NO_PAD]), half, oi).map(|m| (oi, m + MARGIN)))
                 .filter(|&(oi, m)| self.obstacles[oi].poly.dist(p.center) < crate::tri::covering(m) + reach)
                 .collect();
             let edge = self.wire_edge_margin(net, half) + MARGIN;
@@ -408,7 +530,7 @@ impl Board {
         let default_width = d.rule.width.ok_or_else(|| anyhow!("the design rule gives no wire width"))?;
         let default_via = via_spec(d, d.via_padstacks.first().ok_or_else(|| anyhow!("the design names no via padstack"))?)?;
         let mut classes = Vec::new();
-        let mut rules = Rules { design: RuleSet::from_dsn(&d.rule), classes: Vec::new() };
+        let mut class_rules = Vec::new();
         let mut net_class: HashMap<String, usize> = HashMap::new();
         for c in &d.classes {
             let via = match c.use_via.first() {
@@ -417,7 +539,7 @@ impl Board {
             };
             let ci = classes.len();
             classes.push(ClassInfo { width: c.rule.width.unwrap_or(default_width), via });
-            rules.classes.push(RuleSet::from_dsn(&c.rule));
+            class_rules.push(RuleSet::from_dsn(&c.rule));
             for n in &c.nets {
                 net_class.insert(n.clone(), ci);
             }
@@ -425,7 +547,9 @@ impl Board {
         // nets of no class follow the design's rules
         let default_class = classes.len();
         classes.push(ClassInfo { width: default_width, via: default_via.clone() });
-        rules.classes.push(RuleSet::default());
+        class_rules.push(RuleSet::default());
+        let pad_rules: Vec<f64> = d.padstacks.values().filter_map(|p| p.clearance).collect();
+        let rules = Rules::new(&RuleSet::from_dsn(&d.rule), &class_rules, &pad_rules);
 
         // nets
         let mut nets: Vec<NetInfo> = Vec::new();
@@ -503,7 +627,7 @@ impl Board {
                 if let Some(ni) = net {
                     nets[ni].pads.push(pi);
                 }
-                pads.push(Pad { reference: place.reference.clone(), pin: pin.id.clone(), net, center, shapes, through_hole, neck: f64::INFINITY, anchor: center });
+                pads.push(Pad { reference: place.reference.clone(), pin: pin.id.clone(), net, center, shapes, through_hole, neck: f64::INFINITY, anchor: center, joined: pi, joined_box: (center, center), clearance: ps.clearance });
             }
             // image keepouts are in the image's coordinates, like its pins
             for k in &image.keepouts {
@@ -543,6 +667,7 @@ impl Board {
         }
 
         let mut board = Board { layers, outline, pads, obstacles, nets, classes, rules };
+        board.join_pads();
         board.necks();
         board.anchors();
         Ok(board)

@@ -85,6 +85,62 @@ impl Neg for V {
 }
 
 /// Signed area * 2 of triangle abc (> 0 when counter-clockwise).
+/// The bend points of the shortest path through the portals (pairs of point indices, left
+/// and right as seen moving on; the first and the last a single point): the funnel algorithm
+/// (string pulling). Every bend it finds before the last portal is final: portals after the
+/// last ones given cannot move it.
+pub fn funnel(pts: &[V], portals: &[(usize, usize)]) -> Vec<usize> {
+    let same = |a: usize, b: usize| pts[a].dist(pts[b]) < 1e-12;
+    let dir = |a: usize, b: usize| pts[b] - pts[a];
+    // the turn from a to b round c, with points in one line (to rounding) counted as none
+    let turn = |c: usize, a: usize, b: usize| {
+        let (u, w) = (dir(c, a), dir(c, b));
+        let x = u.cross(w);
+        if x.abs() <= 1e-9 * u.len() * w.len() { 0.0 } else { x }
+    };
+    let start = portals[0].0;
+    let mut path = vec![start];
+    let (mut apex, mut left, mut right) = (start, start, start);
+    let (mut left_i, mut right_i) = (0, 0);
+    let mut i = 1;
+    while i < portals.len() {
+        let (l, r) = portals[i];
+        // the right side: tighten, or the left tip becomes a bend when it is crossed
+        if same(apex, right) || turn(apex, right, r) >= 0.0 {
+            if same(apex, right) || turn(apex, left, r) < 0.0 {
+                right = r;
+                right_i = i;
+            } else {
+                path.push(left);
+                apex = left;
+                right = apex;
+                right_i = left_i;
+                i = left_i + 1;
+                continue;
+            }
+        }
+        if same(apex, left) || turn(apex, left, l) <= 0.0 {
+            if same(apex, left) || turn(apex, right, l) > 0.0 {
+                left = l;
+                left_i = i;
+            } else {
+                path.push(right);
+                apex = right;
+                left = apex;
+                left_i = right_i;
+                i = right_i + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let end = portals[portals.len() - 1].0;
+    if !same(*path.last().unwrap(), end) {
+        path.push(end);
+    }
+    path
+}
+
 pub fn orient(a: V, b: V, c: V) -> f64 {
     (b - a).cross(c - a)
 }

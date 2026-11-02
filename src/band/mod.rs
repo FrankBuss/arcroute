@@ -1,16 +1,18 @@
 //! The embedding: every wire as a rubber band, the shortest path through its corridor that
-//! keeps the required distance from the copper and from the wires nested inside it.
+//! keeps the required distance from the copper and from the wires of other nets beside it.
 //!
-//! On an edge a wire crosses, the wires between it and an end vertex are nested around that
-//! vertex: the distance the wire keeps from the vertex there is the vertex's own margin plus
-//! the spacing of the nested wires, the same sum the router checks on the edge. A wire is the
-//! shortest path through its corridor that keeps these distances: the funnel algorithm finds
-//! the vertices it bends around in the portals shrunk by them, and the path is made of the
-//! tangents between disks of those radii and arcs around them, smooth where they meet (an arc
-//! spline). It depends only on its own corridor and on the nesting, which the sketch gives,
-//! so every wire is computed once, independently.
+//! A wire is the shortest path through its corridor that keeps its distances: the funnel
+//! algorithm finds the copper it bends around, and the path is made of the tangents between
+//! disks of those radii and arcs around them, smooth where they meet (an arc spline).
+//!
+//! Wires are laid inner first: a wire after the wires nested between it and the copper it
+//! bends around (on the edges it crosses), with the wires of other nets laid before it as
+//! copper (their centre lines, on the side the sketch gives). So a wire keeps its distance
+//! from where its neighbours really are. Toward a vertex whose nested wires are not laid yet,
+//! it keeps their stack (the vertex's margin plus the nested wires and their spacing, the same
+//! sum the router checks on the edge), so it leaves them the room the router counted on.
 
-use crate::board::{Board, ObstacleKind, Pad};
+use crate::board::{Board, Pad, Who};
 use crate::embed::{ArcRun, Embedding, Piece, ViaOut, WireGeom};
 use crate::geom::{orient, point_seg_dist, V};
 use crate::sketch::{Sketch, Step};
@@ -18,15 +20,16 @@ use crate::space::Lump;
 use crate::tri::LayerTri;
 use rayon::prelude::*;
 use rstar::primitives::GeomWithData;
-use rstar::{RTree, AABB};
+use rstar::{RTree, RTreeObject};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::f64::consts::PI;
 
 mod neighbours;
+mod order;
 mod path;
 mod spread;
 
-use neighbours::{centre_points, too_close, NEIGHBOUR_REACH, NEIGHBOUR_ROUNDS, NEIGHBOUR_STEP};
+use neighbours::{centre_points, wire_pokers, wire_step, CentrePoint, Near};
 use path::{band_path, Disk, Prim, Side};
 pub use spread::{calm, spreading, Spread};
 use spread::copper_of;
@@ -68,13 +71,12 @@ struct Necking<'n> {
     /// per piece: its width and the narrow pads at its ends
     pieces: Vec<(f64, Vec<&'n Pad>)>,
     slack: f64,
-    /// per piece, if its wire keeps apart from the pads of its net it does not end at: those
-    /// it ends at
-    apart: Vec<Option<Vec<usize>>>,
+    /// per piece: its wire as copper sees it
+    who: Vec<Who>,
 }
 
 impl<'n> Necking<'n> {
-    fn new(b: &'n Board, sk: &Sketch, pieces: &[PieceInfo], apart: &FxHashSet<usize>) -> Necking<'n> {
+    fn new(b: &'n Board, sk: &Sketch, pieces: &[PieceInfo]) -> Necking<'n> {
         let m = b.rules.max_clearance() + b.widest_half() + crate::board::MARGIN;
         Necking {
             pieces: pieces
@@ -85,13 +87,18 @@ impl<'n> Necking<'n> {
                 })
                 .collect(),
             slack: (sk.via_radius + m).max(crate::tri::covering(m)),
-            apart: pieces
-                .iter()
-                .map(|pc| {
-                    apart.contains(&pc.wire).then(|| sk.wires[pc.wire].steps.iter().filter_map(|st| if let Step::PadStart(p) | Step::PadEnd(p) = *st { Some(p) } else { None }).collect())
-                })
-                .collect(),
+            who: pieces.iter().map(|pc| sk.who(b, pc.wire)).collect(),
         }
+    }
+
+    /// The narrowest half width of any piece.
+    fn narrowest(&self) -> f64 {
+        self.pieces.iter().flat_map(|(w, pads)| std::iter::once(*w).chain(pads.iter().map(|pd| pd.neck))).fold(f64::INFINITY, f64::min) / 2.0
+    }
+
+    /// The half width of piece `pi` where it is not necked.
+    fn full_half(&self, pi: usize) -> f64 {
+        self.pieces[pi].0 / 2.0
     }
 
     /// The half width of piece `pi` at p.
@@ -101,15 +108,9 @@ impl<'n> Necking<'n> {
     }
 
     /// The half width piece `pi` passes vertex v at, and the distance it keeps from it.
-    fn at_vertex(&self, b: &Board, sk: &Sketch, t: &LayerTri, net: usize, pi: usize, v: usize) -> (f64, f64) {
+    fn at_vertex(&self, b: &Board, sk: &Sketch, t: &LayerTri, pi: usize, v: usize) -> (f64, f64) {
         let (w, pads) = &self.pieces[pi];
-        // a pad of the wire's net it does not end at is kept apart from like other copper (if
-        // the wire keeps apart)
-        let other_pad = t.verts[v].owner.filter(|&oi| matches!(b.obstacles[oi].kind, ObstacleKind::Pad(p) if self.apart[pi].as_ref().is_some_and(|ends| !ends.contains(&p))));
-        let margin = |h: f64| match other_pad {
-            Some(oi) => crate::tri::covering(b.wire_apart_margin(net, h, oi)),
-            None => sk.vertex_margin(b, t, v, net, h, &Default::default()),
-        };
+        let margin = |h: f64| sk.vertex_margin(b, t, v, self.who[pi], h, &Default::default());
         let mut best = (w / 2.0, margin(w / 2.0));
         for pd in pads {
             let (h, r) = (pd.neck / 2.0, margin(pd.neck / 2.0));
@@ -122,9 +123,8 @@ impl<'n> Necking<'n> {
 }
 
 /// Embed the wires of the sketch (`only` these, if given), spread apart by `extra` (empty: at
-/// their least distances); the wires in `apart` keep apart from the pads of their net they do
-/// not end at, as from other copper (so they leave their pads straight between them).
-pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &Spread, apart: &FxHashSet<usize>, only: Option<&FxHashSet<usize>>) -> Embedding {
+/// their least distances).
+pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &Spread, only: Option<&FxHashSet<usize>>) -> Embedding {
     let wanted = |wi: usize| only.is_none_or(|o| o.contains(&wi));
     // the wires whose crossings the wanted ones nest with: those on the edges they cross (how
     // far a crossing keeps from a vertex depends only on the wires inside it on its edge)
@@ -208,75 +208,95 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
             crossings[ci].right = r;
         }
     }
-    // the distance every crossing keeps from the vertices at its edge's ends
-    let necking = Necking::new(b, sk, &pieces, apart);
-    let mut rho: Vec<[Option<f64>; 2]> = vec![[None, None]; crossings.len()];
+    // the distance every crossing keeps from the vertices at its edge's ends: while a wire
+    // nested inside it toward a vertex is not laid yet, the stack of the nested wires (the sum
+    // the router checks on the edge, so it leaves them their room); once they are laid, only
+    // the copper's own margin (the laid wires are copper of their own)
+    let necking = Necking::new(b, sk, &pieces);
+    let mut stacked: Vec<[Option<f64>; 2]> = vec![[None, None]; crossings.len()];
     for ci in (0..crossings.len()).filter(|&ci| wanted(crossings[ci].wire)) {
         for side in 0..2 {
-            stack(b, tris, sk, &necking, extra, &crossings, &cross_at, &mut rho, ci, side);
+            stack(b, tris, sk, &necking, extra, &crossings, &cross_at, &mut stacked, ci, side);
         }
     }
-    // the paths: every piece on its own first, then, round by round, a piece too close to a
-    // wire of another net again with that wire's centre line beside it as copper (the inner
-    // one stays, the outer one goes round it), until none is
-    let solve = |pi: usize, wires: &[(V, f64)], prev: &[Prim]| {
+    let radii = |pi: usize, rank: &[usize]| -> Vec<[f64; 2]> {
+        pieces[pi]
+            .crossings
+            .iter()
+            .map(|&ci| {
+                let c = &crossings[ci];
+                let list = &sk.edges[c.layer][c.edge].crossings;
+                [0, 1].map(|s| {
+                    let v = if s == 0 { c.left } else { c.right };
+                    let mut between = if tris[c.layer].edges[c.edge].a == v { 0..c.idx } else { c.idx + 1..list.len() };
+                    let open = between.any(|j| cross_at.get(&(c.layer, c.edge, j)).is_none_or(|&cj| rank[crossings[cj].piece] >= rank[pi]));
+                    if open { stacked[ci][s].expect("every crossing of a piece laid has its distances") } else { own(b, tris, sk, &necking, extra, c, v).1 }
+                })
+            })
+            .collect()
+    };
+    let step = wire_step(b, necking.narrowest());
+    let spread: Vec<f64> = pieces
+        .iter()
+        .map(|pc| {
+            let x = pc.crossings.iter().flat_map(|&ci| [crossings[ci].left, crossings[ci].right]).map(|v| extra.get(&copper_of(&tris[pc.layer], pc.layer, v)).copied().unwrap_or(0.0)).fold(f64::INFINITY, f64::min);
+            if x.is_finite() { x } else { 0.0 }
+        })
+        .collect();
+    let solve = |pi: usize, radii: &[[f64; 2]], near: &[Near]| {
         let pc = &pieces[pi];
         let net = sk.wires[pc.wire].net;
         let half = sk.wires[pc.wire].width / 2.0;
-        let ctx = Ctx { b, sk, net, half, piece: pi, necking: &necking, t: &tris[pc.layer], layer: pc.layer, crossings: &crossings, rho: &rho };
-        let (prims, p) = solve_piece(&ctx, &pc.crossings, (pc.start, pc.start_vertex), (pc.end, pc.end_vertex), wires, prev);
-        (prims, p.first().copied())
+        let ctx = Ctx { b, sk, net, half, piece: pi, necking: &necking, spread: &spread, t: &tris[pc.layer], layer: pc.layer, crossings: &crossings, cross_at: &cross_at };
+        solve_piece(&ctx, &pc.crossings, radii, (pc.start, pc.start_vertex), (pc.end, pc.end_vertex), near)
     };
-    // (every piece on its own, from data no piece changes: in parallel)
-    let (mut geo, mut pinch): (Vec<Vec<Prim>>, Vec<Option<V>>) = pieces.par_iter().enumerate().map(|(pi, pc)| if wanted(pc.wire) { solve(pi, &[], &[]) } else { (Vec::new(), None) }).unzip();
-    // the copper every piece is laid beside: the centre lines of the pieces it came too close
-    // to, where they were in every round (the places a neighbour was in stay: a piece keeps off
-    // all of them, so that two pieces do not swap places round after round), one point per
-    // cell half the point spacing wide
-    let mut beside: Vec<Vec<(V, f64)>> = vec![Vec::new(); pieces.len()];
-    let mut taken: FxHashSet<(usize, i64, i64)> = FxHashSet::default();
-    let cell = |pi: usize, q: V| (pi, (q.x / (NEIGHBOUR_STEP / 2.0)).floor() as i64, (q.y / (NEIGHBOUR_STEP / 2.0)).floor() as i64);
-    let half_of = |pi: usize, p: V| necking.half_at(pi, p);
-    for round in 0..NEIGHBOUR_ROUNDS {
-        let found = too_close(b, sk, &pieces, &geo, &half_of);
-        if found.is_empty() {
-            break;
-        }
-        let mut redo: FxHashSet<usize> = FxHashSet::default();
-        for (pa, pb, at) in found {
-            // the piece of the pair that goes round the other: alternating, so that a piece
-            // that cannot move lets the other try
-            let (m, o) = if (pa < pb) == (round % 2 == 0) { (pb, pa) } else { (pa, pb) };
-            if redo.contains(&o) {
-                continue;
-            }
-            for q in centre_points(&geo[o], at, NEIGHBOUR_REACH) {
-                if taken.insert(cell(m, q)) {
-                    beside[m].push((q, b.wire_spacing(sk.wires[pieces[m].wire].net, half_of(m, at), sk.wires[pieces[o].wire].net, half_of(o, q))));
+    // every piece on its own first, with all wires nested in it stacked (in parallel): which
+    // copper it bends around tells the wires it nests around
+    let laid: Vec<bool> = pieces.iter().map(|pc| wanted(pc.wire)).collect();
+    let unranked = vec![usize::MAX; pieces.len()];
+    let alone: Vec<Laid> = pieces.par_iter().enumerate().map(|(pi, _)| if laid[pi] { solve(pi, &radii(pi, &unranked), &[]) } else { Default::default() }).collect();
+    let rank = order::inner_first(&order::nesting(tris, sk, &pieces, &crossings, &cross_at, &alone), &laid);
+    // then every piece again, inner first, beside the wires of other nets laid before it (in
+    // waves of pieces that do not neighbour each other, in parallel); where it does not fit
+    // so, but alone, it stays as alone
+    let boxes: Vec<(V, V)> = pieces
+        .iter()
+        .map(|pc| {
+            let t = &tris[pc.layer];
+            let pts: Vec<V> = pc.crossings.iter().flat_map(|&ci| [crossings[ci].left, crossings[ci].right]).map(|v| t.verts[v].p).chain([pc.start, pc.end]).collect();
+            crate::geom::bbox(&pts)
+        })
+        .collect();
+    let most = extra.values().fold(0.0, |a: f64, &x| a.max(x));
+    let reach = b.rules.max_clearance() + 2.0 * b.widest_half() + crate::board::MARGIN + most + step;
+    let (waves, before) = order::waves(&rank, &pieces, &boxes, reach);
+    let mut geo: Vec<Vec<Prim>> = vec![Vec::new(); pieces.len()];
+    let mut pinch: Vec<Option<V>> = vec![None; pieces.len()];
+    let mut centre: Vec<Vec<CentrePoint>> = vec![Vec::new(); pieces.len()];
+    for wave in waves {
+        let done: Vec<(usize, Vec<Prim>, Option<V>)> = wave
+            .par_iter()
+            .map(|&pi| {
+                let net = sk.wires[pieces[pi].wire].net;
+                let near: Vec<Near> = before[pi].iter().map(|&q| Near { piece: q, net: sk.wires[pieces[q].wire].net, pts: &centre[q] }).filter(|w| w.net != net).collect();
+                let (prims, pinched, _) = solve(pi, &radii(pi, &rank), &near);
+                if pinched.is_empty() || !alone[pi].1.is_empty() {
+                    (pi, prims, pinched.first().copied())
+                } else {
+                    (pi, alone[pi].0.clone(), None)
                 }
-            }
-            redo.insert(m);
-        }
-        // a piece laid beside its neighbours replaces the one before only where it fits (all of
-        // a round from the geometry before it: in parallel)
-        let redone: Vec<(usize, Vec<Prim>, Option<V>)> = redo
-            .into_par_iter()
-            .map(|pi| {
-                let (prims, p) = solve(pi, &beside[pi], &geo[pi]);
-                (pi, prims, p)
             })
             .collect();
-        for (pi, prims, p) in redone {
-            if p.is_none() || pinch[pi].is_some() {
-                geo[pi] = prims;
-                pinch[pi] = p;
-            }
+        for (pi, prims, p) in done {
+            centre[pi] = centre_points(&prims, step, |q| necking.half_at(pi, q));
+            geo[pi] = prims;
+            pinch[pi] = p;
         }
     }
     let failed: Vec<(usize, V)> = pinch.iter().enumerate().filter_map(|(pi, p)| p.map(|at| (pieces[pi].wire, at))).collect();
     let geo: Vec<Option<Vec<Prim>>> = geo.into_iter().enumerate().map(|(pi, g)| wanted(pieces[pi].wire).then_some(g)).collect();
     // output, split where the neck width changes
-    let mut wires: Vec<WireGeom> = (0..sk.wires.len()).map(|wi| WireGeom { net: sk.wires[wi].net, pieces: Vec::new(), vias: std::mem::take(&mut vias[wi]) }).collect();
+    let mut wires: Vec<WireGeom> = (0..sk.wires.len()).map(|wi| WireGeom { who: sk.who(b, wi), pieces: Vec::new(), vias: std::mem::take(&mut vias[wi]) }).collect();
     for (pi, pc) in pieces.iter().enumerate() {
         let Some(prims) = &geo[pi] else { continue };
         let width_at = |p: V| 2.0 * necking.half_at(pi, p);
@@ -314,6 +334,10 @@ pub fn embed(b: &Board, tris: &[LayerTri], sk: &Sketch, site_pts: &[V], extra: &
     Embedding { wires, failed, steiner }
 }
 
+/// A piece laid: its path, where it was pinched and the copper it bends around (vertex or id,
+/// disk).
+type Laid = (Vec<Prim>, Vec<V>, Vec<(usize, Disk)>);
+
 /// What the shapes of a piece are made from.
 struct Ctx<'x> {
     b: &'x Board,
@@ -323,11 +347,14 @@ struct Ctx<'x> {
     half: f64,
     piece: usize,
     necking: &'x Necking<'x>,
+    /// per piece: spreading's extra between it and other wires (the least extra of the copper
+    /// at its portals)
+    spread: &'x [f64],
     t: &'x LayerTri,
     /// its index among the signal layers
     layer: usize,
     crossings: &'x [CrossInfo],
-    rho: &'x [[Option<f64>; 2]],
+    cross_at: &'x FxHashMap<(usize, usize, usize), usize>,
 }
 
 /// A wall of a corridor: its position among the portals, its side, its ends as (point,
@@ -337,23 +364,26 @@ type Wall = (usize, usize, (V, Option<usize>), (V, Option<usize>), V);
 /// A portal of a corridor: its two ends (vertex, disk), left and right.
 type Portal = [(usize, Disk); 2];
 
-/// The path of one piece: through its portals (`real` crossings) from `start` to `end`.
+/// The path of one piece: through its portals (`real` crossings, keeping `radii` from their
+/// ends) from `start` to `end`, beside the laid wires `near` it.
 ///
 /// First the bends: every portal is shrunk by the distances its ends keep, and the funnel
 /// algorithm finds the shortest path of points through them, which tells which vertices the
 /// path bends around, on which side. Then the exact path: tangents between the bends' disks
 /// and arcs around them. A bend it turns the wrong way at is dropped, and copper it comes too
-/// close to (a vertex of a portal, or copper reaching in across a wall of the corridor)
-/// becomes a bend, until there is neither. Returns the path and where its tangents were
-/// pinched.
-fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Option<usize>), wires: &[(V, f64)], prev: &[Prim]) -> (Vec<Prim>, Vec<V>) {
+/// close to (a vertex of a portal, copper or a laid wire reaching into the corridor) becomes
+/// a bend, until there is neither. Returns the path, where its tangents were pinched and the
+/// copper it bends around (vertex or id, disk).
+#[allow(clippy::too_many_arguments)]
+fn solve_piece(ctx: &Ctx, real: &[usize], radii: &[[f64; 2]], start: (V, Option<usize>), end: (V, Option<usize>), near: &[Near]) -> Laid {
     let t = ctx.t;
     // the two sides of every portal: (vertex, disk)
     let sides: Vec<Portal> = real
         .iter()
-        .map(|&ci| {
+        .zip(radii)
+        .map(|(&ci, r)| {
             let c = &ctx.crossings[ci];
-            let side = |v: usize, s: usize, side: Side| (v, Disk { c: t.verts[v].p, r: ctx.rho[ci][s].expect("every crossing of a piece laid has its distances"), side });
+            let side = |v: usize, s: usize, side: Side| (v, Disk { c: t.verts[v].p, r: r[s], side });
             [side(c.left, 0, Side::Left), side(c.right, 1, Side::Right)]
         })
         .collect();
@@ -376,7 +406,7 @@ fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Op
     // copper beyond a wall whose disk reaches into the corridor: on the wall's side, at its
     // place, at its margin; an obstacle's next samples also as far beyond it as the wires
     // nested at a portal vertex of that obstacle (they go along its outline too)
-    let margin = |u: usize| ctx.necking.at_vertex(ctx.b, ctx.sk, t, ctx.net, ctx.piece, u).1;
+    let margin = |u: usize| ctx.necking.at_vertex(ctx.b, ctx.sk, t, ctx.piece, u).1;
     let mut held: FxHashMap<usize, f64> = FxHashMap::default();
     let mut nested: FxHashMap<usize, f64> = FxHashMap::default();
     for &(v, d) in sides.iter().flatten() {
@@ -392,6 +422,8 @@ fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Op
     walls.sort_by_key(|w| w.0);
     let mut found: FxHashSet<usize> = FxHashSet::default();
     let mut pokers: Vec<(usize, usize, Disk)> = Vec::new();
+    // the copper the piece keeps off at its own margin (no wires nested): (position, disk)
+    let mut own: Vec<(usize, Disk)> = sides.iter().enumerate().flat_map(|(k, p)| p.map(|(v, d)| (k + 1, Disk { r: margin(v), ..d }))).collect();
     for &(pos, s, (pp, p), (pq, q), po) in &walls {
         let reach = base.max(p.map_or(0.0, stack_of)).max(q.map_or(0.0, stack_of));
         let inside = orient(pp, pq, po);
@@ -412,33 +444,31 @@ fn solve_piece(ctx: &Ctx, real: &[usize], start: (V, Option<usize>), end: (V, Op
                 continue;
             }
             found.insert(u);
-            pokers.push((pos, u, Disk { c: pu, r: m + stack, side: if s == 0 { Side::Left } else { Side::Right } }));
+            let side = if s == 0 { Side::Left } else { Side::Right };
+            pokers.push((pos, u, Disk { c: pu, r: m + stack, side }));
+            own.push((pos, Disk { c: pu, r: m, side }));
         }
     }
-    // the wires of other nets beside it (centre points and the distance kept from them), on
-    // the side they lie of the path laid before, in the cell nearest them
-    if !wires.is_empty() && !prev.is_empty() {
-        let path: Vec<V> = prev.iter().flat_map(|p| p.samples()).collect();
-        let mids: Vec<V> = std::iter::once(start.0).chain(sides.iter().map(|[(_, l), (_, r)]| l.c.lerp(r.c, 0.5))).chain(std::iter::once(end.0)).collect();
-        let lefts: Vec<V> = std::iter::once(start.0).chain(sides.iter().map(|[(_, l), _]| l.c)).chain(std::iter::once(end.0)).collect();
-        let nearest = |q: V, pts: &[V]| (0..pts.len() - 1).min_by(|&i, &j| point_seg_dist(q, pts[i], pts[i + 1]).total_cmp(&point_seg_dist(q, pts[j], pts[j + 1]))).unwrap_or(0);
-        for (k, &(c, r)) in wires.iter().enumerate() {
-            let pos = nearest(c, &mids);
-            let i = nearest(c, &path);
-            let (a, bq) = (path[i], path[i + 1]);
-            // the left wall of that cell, seen from the same piece of path
-            let wall = lefts[pos].lerp(lefts[pos + 1], 0.5);
-            let left = orient(a, bq, c) * orient(a, bq, wall) > 0.0;
-            pokers.push((pos, usize::MAX - 1 - k, Disk { c, r, side: if left { Side::Left } else { Side::Right } }));
-        }
-    }
-    let (_, prims, pinched) = band_path(start.0, end.0, &sides, &pokers);
-    (prims, pinched)
+    let wires = wire_pokers(ctx, real, &sides, &walls, &own, start.0, end.0, near);
+    pokers.extend(wires);
+    let (bends, prims, pinched) = band_path(start.0, end.0, &sides, &pokers);
+    (prims, pinched, bends)
 }
 
-/// The distance crossing `ci` keeps from the vertex on its side `side` (0 left, 1 right): the
-/// vertex's margin for the wire and, for the wire nested inside it on the edge, that wire's
-/// distance plus their spacing: the same sum the router checks on the edge.
+/// The half width crossing c passes vertex v at, the distance it keeps from v's copper alone
+/// and spreading's extra there (it adds to every distance kept from other copper, none from
+/// the wire's own, and nothing where the wire is necked: the room there is the neck's).
+fn own(b: &Board, tris: &[LayerTri], sk: &Sketch, necking: &Necking, extra: &Spread, c: &CrossInfo, v: usize) -> (f64, f64, f64) {
+    let t = &tris[c.layer];
+    let (half, r0) = necking.at_vertex(b, sk, t, c.piece, v);
+    let x = if half < sk.wires[c.wire].width / 2.0 { 0.0 } else { extra.get(&copper_of(t, c.layer, v)).copied().unwrap_or(0.0) };
+    (half, if r0 > 0.0 { r0 + x } else { r0 }, x)
+}
+
+/// The distance crossing `ci` keeps from the vertex on its side `side` (0 left, 1 right) with
+/// the wires nested inside it on the edge stacked: the vertex's margin for the wire and, for
+/// the wire nested next to it, that wire's distance plus their spacing: the same sum the
+/// router checks on the edge.
 #[allow(clippy::too_many_arguments)]
 fn stack(b: &Board, tris: &[LayerTri], sk: &Sketch, necking: &Necking, extra: &Spread, crossings: &[CrossInfo], cross_at: &FxHashMap<(usize, usize, usize), usize>, rho: &mut [[Option<f64>; 2]], ci: usize, side: usize) -> f64 {
     if let Some(r) = rho[ci][side] {
@@ -448,13 +478,8 @@ fn stack(b: &Board, tris: &[LayerTri], sk: &Sketch, necking: &Necking, extra: &S
     let t = &tris[c.layer];
     let v = if side == 0 { c.left } else { c.right };
     let net = sk.wires[c.wire].net;
-    // spreading adds to every distance kept from other copper (none from the wire's own), but
-    // not where the wire is necked (the room there is the neck's)
-    let (half, r0) = necking.at_vertex(b, sk, t, net, c.piece, v);
-    let necked = half < sk.wires[c.wire].width / 2.0;
-    let x = if necked { 0.0 } else { extra.get(&copper_of(t, c.layer, v)).copied().unwrap_or(0.0) };
+    let (half, mut r, x) = own(b, tris, sk, necking, extra, c, v);
     let grow = |d: f64| if d > 0.0 { d + x } else { d };
-    let mut r = grow(r0);
     let list = &sk.edges[c.layer][c.edge].crossings;
     let inner = if t.edges[c.edge].a == v { c.idx.checked_sub(1) } else { Some(c.idx + 1).filter(|&i| i < list.len()) };
     if let Some(&nci) = inner.and_then(|ii| cross_at.get(&(c.layer, c.edge, ii))) {
@@ -462,7 +487,7 @@ fn stack(b: &Board, tris: &[LayerTri], sk: &Sketch, necking: &Necking, extra: &S
         let nside = if n.left == v { 0 } else { 1 };
         let nnet = sk.wires[n.wire].net;
         // no spacing between wires that meet at copper of their net
-        let spacing = if sk.meet_at(b, t, v, nnet, net) { 0.0 } else { grow(b.wire_spacing(nnet, necking.at_vertex(b, sk, t, nnet, n.piece, v).0, net, half)) };
+        let spacing = if sk.meet_at(b, t, v, necking.who[n.piece], necking.who[c.piece]) { 0.0 } else { grow(b.wire_spacing(nnet, necking.at_vertex(b, sk, t, n.piece, v).0, net, half)) };
         r = r.max(stack(b, tris, sk, necking, extra, crossings, cross_at, rho, nci, nside) + spacing);
     }
     rho[ci][side] = Some(r);
