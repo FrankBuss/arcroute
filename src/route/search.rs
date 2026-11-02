@@ -22,6 +22,39 @@ enum Pass {
     Point(V),
 }
 
+/// What a path passes, as a Bloom filter: a triangle or via site not in it is not on the path.
+#[derive(Clone, Copy, Default)]
+struct PathSet([u64; 4]);
+
+/// A triangle (layer, index) or a via site as a key of a `PathSet`.
+#[derive(Clone, Copy, PartialEq)]
+enum PathItem {
+    Tri(usize, usize),
+    Site(usize),
+}
+
+impl PathSet {
+    fn bits(item: PathItem) -> [(usize, u64); 2] {
+        let key = match item {
+            PathItem::Tri(l, f) => ((f as u64) << 3) | l as u64,
+            PathItem::Site(s) => ((s as u64) << 3) | 7,
+        };
+        let h = key.wrapping_mul(0x9E3779B97F4A7C15);
+        [((h >> 56) as usize & 3, 1 << ((h >> 50) & 63)), ((h >> 40) as usize & 3, 1 << ((h >> 34) & 63))]
+    }
+
+    fn with(mut self, item: PathItem) -> PathSet {
+        for (i, m) in Self::bits(item) {
+            self.0[i] |= m;
+        }
+        self
+    }
+
+    fn may_contain(&self, item: PathItem) -> bool {
+        Self::bits(item).iter().all(|&(i, m)| self.0[i] & m != 0)
+    }
+}
+
 /// A* open set: (estimated total, cost so far, node, its state)
 type Heap = BinaryHeap<Reverse<(OrderedFloat<f64>, OrderedFloat<f64>, Node, u32)>>;
 
@@ -424,8 +457,9 @@ impl Router<'_> {
         // the states: the band and the penalties so far
         let mut states: Vec<(Band, f64)> = Vec::new();
         let mut portals = Portals::default();
-        // the expanded nodes, each with the index of the one it came from
-        let mut settled: Vec<(Node, u32)> = Vec::new();
+        // the expanded nodes, each with the index of the one it came from and what its path
+        // passes
+        let mut settled: Vec<(Node, u32, PathSet)> = Vec::new();
         let mut heap: Heap = BinaryHeap::new();
         let mut start_of: HashMap<Node, Step> = HashMap::default();
         let mut cache = SearchCache::default();
@@ -479,9 +513,12 @@ impl Router<'_> {
         let mut expansions = 0usize;
         let mut goal: Option<(Node, Goal)> = None;
         let mut succ: Vec<(Node, f64, Pass)> = Vec::new();
-        // the triangles and via sites on the path to the node expanded, marked with its number
-        let mut tri_mark: Vec<Vec<usize>> = self.tris.iter().map(|t| vec![0; t.tris.len()]).collect();
-        let mut site_mark: Vec<usize> = vec![0; self.sites.pts.len()];
+        // the triangle a gap node came from, the via site of a site node
+        let item_of = |n: Node| match n {
+            Node::Gap { layer, edge, into, .. } => self.tris[layer].across(edge, into).map(|f| PathItem::Tri(layer, f)),
+            Node::Site { site, .. } => Some(PathItem::Site(site)),
+            Node::Branch { .. } => None,
+        };
         // a node is expanded again when a cheaper way to it turns up later (its cost depends on
         // the way: the band pulled through it), as in triangulation A*
         while let Some(Reverse((_, _, node, state))) = heap.pop() {
@@ -489,7 +526,9 @@ impl Router<'_> {
                 continue;
             }
             let here_idx = settled.len() as u32;
-            settled.push((node, best[&node].1));
+            let up = best[&node].1;
+            let passed = if up == NONE { PathSet::default() } else { settled[up as usize].2 };
+            settled.push((node, up, item_of(node).map_or(passed, |it| passed.with(it))));
             expansions += 1;
             if expansions > self.params.max_expansions {
                 break;
@@ -520,31 +559,30 @@ impl Router<'_> {
             }
             self.expand(&ctx, node, here, &mut cache, &mut succ);
             // the path stays simple: it passes through every triangle and uses every via site
-            // only once (passing a triangle twice, it would cross itself or wind around a vertex)
-            let from = |n: Node| match n {
-                Node::Gap { layer, edge, into, .. } => self.tris[layer].across(edge, into).map(|f| (layer, f)),
-                Node::Site { .. } | Node::Branch { .. } => None,
+            // only once (passing a triangle twice, it would cross itself or wind around a vertex);
+            // the path is walked only where its filter may hold the item
+            let passed = settled[here_idx as usize].2;
+            let on_path = |it: PathItem| {
+                if !passed.may_contain(it) {
+                    return false;
+                }
+                let mut k = here_idx;
+                while k != NONE {
+                    let (n, up, _) = settled[k as usize];
+                    if item_of(n) == Some(it) {
+                        return true;
+                    }
+                    k = up;
+                }
+                false
             };
-            let mut k = here_idx;
-            while k != NONE {
-                let (n, up) = settled[k as usize];
-                if let Some((l, f)) = from(n) {
-                    tri_mark[l][f] = expansions;
-                }
-                if let Node::Site { site, .. } = n {
-                    site_mark[site] = expansions;
-                }
-                k = up;
-            }
-            let on_path_tri = |(l, f): (usize, usize)| tri_mark[l][f] == expansions;
-            let on_path_site = |s: usize| site_mark[s] == expansions;
             for (next, pen, pass) in succ.drain(..) {
                 let again = match (node, next) {
-                    (_, Node::Gap { .. }) => from(next).is_some_and(on_path_tri),
-                    (Node::Site { site: s0, .. }, Node::Site { site, .. }) => site != s0 && on_path_site(site),
-                    (Node::Gap { layer, into, .. }, Node::Site { site, .. }) => on_path_site(site) || on_path_tri((layer, into)),
-                    (Node::Gap { layer, into, .. }, Node::Branch { .. }) => on_path_tri((layer, into)),
-                    (_, Node::Site { site, .. }) => on_path_site(site),
+                    (_, Node::Gap { .. }) => item_of(next).is_some_and(on_path),
+                    (Node::Site { site: s0, .. }, Node::Site { site, .. }) => site != s0 && on_path(PathItem::Site(site)),
+                    (Node::Gap { layer, into, .. }, Node::Site { site, .. }) => on_path(PathItem::Site(site)) || on_path(PathItem::Tri(layer, into)),
+                    (Node::Gap { layer, into, .. }, Node::Branch { .. }) => on_path(PathItem::Tri(layer, into)),
+                    (_, Node::Site { site, .. }) => on_path(PathItem::Site(site)),
                     (_, Node::Branch { .. }) => false,
                 };
                 // from one end of an edge across it to its other end: on which side of the edge

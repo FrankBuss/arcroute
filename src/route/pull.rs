@@ -2,7 +2,7 @@
 //! portals it has crossed, pulled tight (string pulling), so that the search measures every
 //! path by the length its wire will have, not by points fixed on the edges.
 
-use crate::geom::{funnel, point_seg_dist, V};
+use crate::geom::{point_seg_dist, same, turn, V};
 
 const NONE: u32 = u32::MAX;
 
@@ -11,65 +11,83 @@ const NONE: u32 = u32::MAX;
 #[derive(Default)]
 pub(super) struct Portals(Vec<(V, V, u32)>);
 
-/// A partial path pulled tight: its length up to its last bend that later portals cannot move
-/// (the apex), and the portals crossed since (the newest `count` of the list at `head`).
+/// A partial path pulled tight, as the funnel algorithm keeps it while it goes on portal by
+/// portal: its length up to its last bend that later portals cannot move (the apex), and the
+/// funnel's left and right tips (each a point with the portal it lies at); `head` is the
+/// newest portal.
 #[derive(Clone, Copy)]
 pub(super) struct Band {
     len: f64,
     apex: V,
+    left: (V, u32),
+    right: (V, u32),
     head: u32,
-    count: u32,
 }
 
 impl Band {
     /// A band ending at p, `len` long.
     pub(super) fn at(p: V, len: f64) -> Band {
-        Band { len, apex: p, head: NONE, count: 0 }
+        Band { len, apex: p, left: (p, NONE), right: (p, NONE), head: NONE }
     }
 
-    /// The portals since the apex, oldest first.
-    fn since(&self, all: &Portals) -> Vec<(V, V)> {
-        let mut out = Vec::with_capacity(self.count as usize);
-        let mut k = self.head;
-        for _ in 0..self.count {
-            let (l, r, prev) = all.0[k as usize];
-            out.push((l, r));
-            k = prev;
+    /// The portals of this band after portal `k`, oldest first.
+    fn after(&self, all: &Portals, k: u32) -> Vec<(V, V, u32)> {
+        let mut out = Vec::new();
+        let mut i = self.head;
+        while i != k && i != NONE {
+            let (l, r, prev) = all.0[i as usize];
+            out.push((l, r, i));
+            i = prev;
         }
         out.reverse();
         out
     }
 
-    /// The band from the apex through `portals`, on to `end` if given: its bends before the
-    /// end with the portal each lies at, and its length.
-    fn pull(&self, portals: &[(V, V)], end: Option<V>) -> (Vec<(V, usize)>, f64) {
-        let mut pts = vec![self.apex];
-        let mut idx = vec![(0, 0)];
-        for &(l, r) in portals.iter().chain(end.map(|e| (e, e)).iter()) {
-            pts.extend([l, r]);
-            idx.push((pts.len() - 2, pts.len() - 1));
+    /// The funnel on through the given portals (left and right as seen moving on): a tip the
+    /// other side crosses becomes the apex, and the portals after it are taken again.
+    fn advance(mut self, all: &Portals, mut queue: Vec<(V, V, u32)>, end: Option<V>) -> Band {
+        let mut i = 0;
+        while i < queue.len() {
+            let (l, r, k) = queue[i];
+            let mut bend = None;
+            if same(self.apex, self.right.0) || turn(self.apex, self.right.0, r) >= 0.0 {
+                if same(self.apex, self.right.0) || turn(self.apex, self.left.0, r) < 0.0 {
+                    self.right = (r, k);
+                } else {
+                    bend = Some(self.left);
+                }
+            }
+            if bend.is_none() && (same(self.apex, self.left.0) || turn(self.apex, self.left.0, l) <= 0.0) {
+                if same(self.apex, self.left.0) || turn(self.apex, self.right.0, l) > 0.0 {
+                    self.left = (l, k);
+                } else {
+                    bend = Some(self.right);
+                }
+            }
+            if let Some(tip) = bend {
+                self.len += self.apex.dist(tip.0);
+                (self.apex, self.left, self.right) = (tip.0, tip, tip);
+                // (a bend at the end point ends the band)
+                queue = if tip.1 == NONE { Vec::new() } else { self.after(all, tip.1) };
+                queue.extend(end.filter(|_| tip.1 != NONE).map(|p| (p, p, NONE)));
+                i = 0;
+                continue;
+            }
+            i += 1;
         }
-        let path = funnel(&pts, &idx);
-        let len = path.windows(2).map(|w| pts[w[0]].dist(pts[w[1]])).sum();
-        let bends = if path.len() > 2 { path[1..path.len() - 1].iter().map(|&k| (pts[k], (k - 1) / 2)).collect() } else { Vec::new() };
-        (bends, len)
+        self
     }
 
-    /// The band through one more portal (left and right as seen moving on): the apex moves on
-    /// to its last bend.
+    /// The band through one more portal (left and right as seen moving on).
     pub(super) fn through(&self, all: &mut Portals, l: V, r: V) -> Band {
         all.0.push((l, r, self.head));
-        let next = Band { head: (all.0.len() - 1) as u32, count: self.count + 1, ..*self };
-        let portals = next.since(all);
-        let (bends, _) = next.pull(&portals, None);
-        let Some(&(apex, k)) = bends.last() else { return next };
-        let len = self.len + bends.iter().fold((0.0, self.apex), |(s, at), &(p, _)| (s + at.dist(p), p)).0;
-        Band { len, apex, count: (portals.len() - 1 - k) as u32, ..next }
+        let head = (all.0.len() - 1) as u32;
+        Band { head, ..*self }.advance(all, vec![(l, r, head)], None)
     }
 
     /// The least length the band can have up to its last portal.
     pub(super) fn least(&self, all: &Portals) -> f64 {
-        if self.count == 0 {
+        if self.head == NONE {
             return self.len;
         }
         let (l, r, _) = all.0[self.head as usize];
@@ -78,7 +96,8 @@ impl Band {
 
     /// The length of the band ended at p.
     pub(super) fn to(&self, all: &Portals, p: V) -> f64 {
-        self.len + self.pull(&self.since(all), Some(p)).1
+        let b = self.advance(all, vec![(p, p, NONE)], Some(p));
+        b.len + b.apex.dist(p)
     }
 }
 

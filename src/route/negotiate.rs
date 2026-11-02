@@ -2,14 +2,9 @@
 
 use super::*;
 
-/// Last-mile rip-up (as in Freerouting): when at most this many connections stay open ...
-const LAST_MILE_OPEN: usize = 8;
-/// ... for this many passes without the open count improving ...
-const LAST_MILE_STALL: usize = 3;
-/// ... the wires of other nets nearest to their airlines go, at most this many in all ...
-const LAST_MILE_WIRES: usize = 24;
-/// ... at most this many times per negotiation.
-const LAST_MILE_TRIES: usize = 2;
+/// Passes without fewer open connections than the best state so far that end a negotiation
+/// (it goes back to that state).
+const NEGOTIATE_STALL: usize = 8;
 /// How often a connection is searched, placing the new vias and branch nodes its path asks
 /// for in between (all but the last search may ask for them).
 const VIA_ROUNDS: usize = 2;
@@ -399,9 +394,9 @@ impl Router<'_> {
         let t0 = std::time::Instant::now();
         let mut prev_incomplete = usize::MAX;
         let mut stagnation = 0usize;
-        let mut best_open = usize::MAX;
+        // the state with the fewest open connections so far
+        let mut best: Option<(usize, Box<Self>)> = None;
         let mut no_improve = 0usize;
-        let mut last_mile = 0usize;
         let mut order: Vec<usize> = (0..self.conns.len()).collect();
         // every call gets its own pass budget; the rip-up price keeps growing across calls
         let pass_limit = self.pass + passes;
@@ -441,19 +436,11 @@ impl Router<'_> {
                 stagnation = 0;
             }
             prev_incomplete = incomplete;
-            if incomplete < best_open {
-                best_open = incomplete;
+            if best.as_ref().is_none_or(|b| incomplete < b.0) {
+                best = Some((incomplete, Box::new(self.clone())));
                 no_improve = 0;
             } else {
                 no_improve += 1;
-            }
-            // (only with passes enough left to route the wires it rips again)
-            if incomplete <= LAST_MILE_OPEN && no_improve >= LAST_MILE_STALL && last_mile < LAST_MILE_TRIES && pass_limit - self.pass > LAST_MILE_STALL {
-                let removed = self.last_mile_ripup(&mut order);
-                eprintln!("  last-mile rip-up: {} wires near the airlines of {} open connections", removed, incomplete);
-                last_mile += 1;
-                no_improve = 0;
-                stagnation = 0;
             }
             if stagnation >= 2 {
                 // shuffle the order (Fisher-Yates)
@@ -463,7 +450,15 @@ impl Router<'_> {
                 }
             }
             self.pass += 1;
-            if self.pass > pass_limit || t0.elapsed().as_secs_f64() > self.params.time_budget {
+            if self.pass > pass_limit || no_improve >= NEGOTIATE_STALL || t0.elapsed().as_secs_f64() > self.params.time_budget {
+                // back to the best state, going on with the pass count and the time spent
+                if let Some((open, b)) = best.take().filter(|b| b.0 < incomplete) {
+                    let (pass, rips) = (self.pass, self.rip_count);
+                    *self = *b;
+                    (self.pass, self.rip_count) = (pass, rips);
+                    eprintln!("  back to the state with {} open connections", open);
+                }
+                let incomplete = self.open_count();
                 self.log.push(format!("stopped after pass {} with {} open connections ({} rip-ups, {:.0}s)", pass, incomplete, self.rip_count, t0.elapsed().as_secs_f64()));
                 let open: Vec<String> = (0..self.conns.len()).filter(|&ci| self.conns[ci].wire.is_none()).map(|ci| self.conn_name(ci)).collect();
                 self.log.push(format!("open: {}", open.join(", ")));
@@ -481,58 +476,6 @@ impl Router<'_> {
             Target::Pad(p) => self.board.pads[p].name(),
         };
         format!("{} {}->{}", self.board.nets[c.net].name, self.board.pads[c.src].name(), target)
-    }
-
-    /// Rip up the wires of other nets nearest to the airlines of the open connections and move
-    /// those connections to the front of the order, so that they take their room first.
-    fn last_mile_ripup(&mut self, order: &mut Vec<usize>) -> usize {
-        let open: Vec<usize> = order.iter().copied().filter(|&ci| self.conns[ci].wire.is_none()).collect();
-        if open.is_empty() {
-            return 0;
-        }
-        let per_conn = LAST_MILE_WIRES.div_ceil(open.len());
-        let mut victims: Vec<usize> = Vec::new();
-        for &ci in &open {
-            let c = &self.conns[ci];
-            let a = self.board.pads[c.src].center;
-            let b = match c.target {
-                Target::Pad(p) => self.board.pads[p].center,
-                Target::Plane => a,
-            };
-            // the airline's box, grown by a quarter of its span (at least 0.5 mm)
-            let grow = ((a.x - b.x).abs().max((a.y - b.y).abs()) / 4.0).max(0.5);
-            let (lo, hi) = crate::geom::bbox(&[a, b]);
-            let inside = |p: V| p.x >= lo.x - grow && p.x <= hi.x + grow && p.y >= lo.y - grow && p.y <= hi.y + grow;
-            let mut near: Vec<(f64, usize)> = Vec::new();
-            for (wi, w) in self.sketch.wires.iter().enumerate() {
-                if !w.alive || w.net == c.net || victims.contains(&wi) {
-                    continue;
-                }
-                let d = w
-                    .steps
-                    .iter()
-                    .filter_map(|st| match *st {
-                        Step::Cross { layer, edge } => Some(self.tris[layer].edge_mid(edge)),
-                        Step::Via { site, .. } => Some(self.sites.pts[site]),
-                        _ => None,
-                    })
-                    .filter(|&p| inside(p))
-                    .map(|p| point_seg_dist(p, a, b))
-                    .fold(f64::INFINITY, f64::min);
-                if d.is_finite() {
-                    near.push((d, wi));
-                }
-            }
-            near.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
-            victims.extend(near.into_iter().take(per_conn).map(|(_, wi)| wi));
-        }
-        victims.truncate(LAST_MILE_WIRES);
-        let removed = victims.iter().filter(|&&wi| self.sketch.wires[wi].alive).count();
-        self.rip_all(victims, &mut Found::default());
-        self.settle(None);
-        order.retain(|ci| !open.contains(ci));
-        order.splice(0..0, open);
-        removed
     }
 
     fn next_rand(&mut self) -> f64 {

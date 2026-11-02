@@ -94,8 +94,8 @@ rounding. The verification checks the result against the rules without that marg
    Negotiated congestion as in Freerouting: a path may use an edge
    without room or an occupied site at the price of the wires it has to rip up (with the wires
    attached to them, which go too), which grows with the pass; ripped connections are routed in
-   the next pass; a last-mile rip-up clears the airlines of the few connections that stay open
-   (while passes enough are left to route them again). An edge the fixed copper alone leaves too short
+   the next pass. The negotiation keeps the state with the fewest open connections and ends
+   when 8 passes reach none better (or at its time budget), going back to that state. An edge the fixed copper alone leaves too short
    is never used. A path is simple: it passes through every triangle and uses every via site
    only once (else it could cross itself or wind around a vertex). A net is a tree: its branch
    points are vertices of the triangulation like vias (on one layer, no drill). A path may start

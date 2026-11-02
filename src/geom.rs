@@ -84,20 +84,26 @@ impl Neg for V {
     }
 }
 
-/// Signed area * 2 of triangle abc (> 0 when counter-clockwise).
+/// The turn from a to b seen from c (the cross product of c→a and c→b), with points in one
+/// line (to rounding) counted as none.
+pub fn turn(c: V, a: V, b: V) -> f64 {
+    let (u, w) = (a - c, b - c);
+    let x = u.cross(w);
+    if x.abs() <= 1e-9 * u.len() * w.len() { 0.0 } else { x }
+}
+
+/// Whether two points are one (to rounding).
+pub fn same(a: V, b: V) -> bool {
+    a.dist(b) < 1e-12
+}
+
 /// The bend points of the shortest path through the portals (pairs of point indices, left
 /// and right as seen moving on; the first and the last a single point): the funnel algorithm
 /// (string pulling). Every bend it finds before the last portal is final: portals after the
 /// last ones given cannot move it.
 pub fn funnel(pts: &[V], portals: &[(usize, usize)]) -> Vec<usize> {
-    let same = |a: usize, b: usize| pts[a].dist(pts[b]) < 1e-12;
-    let dir = |a: usize, b: usize| pts[b] - pts[a];
-    // the turn from a to b round c, with points in one line (to rounding) counted as none
-    let turn = |c: usize, a: usize, b: usize| {
-        let (u, w) = (dir(c, a), dir(c, b));
-        let x = u.cross(w);
-        if x.abs() <= 1e-9 * u.len() * w.len() { 0.0 } else { x }
-    };
+    let same = |a: usize, b: usize| same(pts[a], pts[b]);
+    let turn = |c: usize, a: usize, b: usize| turn(pts[c], pts[a], pts[b]);
     let start = portals[0].0;
     let mut path = vec![start];
     let (mut apex, mut left, mut right) = (start, start, start);
@@ -141,6 +147,7 @@ pub fn funnel(pts: &[V], portals: &[(usize, usize)]) -> Vec<usize> {
     path
 }
 
+/// Signed area * 2 of triangle abc (> 0 when counter-clockwise).
 pub fn orient(a: V, b: V, c: V) -> f64 {
     (b - a).cross(c - a)
 }
