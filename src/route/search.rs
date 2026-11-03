@@ -76,6 +76,14 @@ struct SearchCtx<'b> {
     branches: HashMap<(usize, usize), Vec<(usize, usize)>>,
 }
 
+impl Node {
+    fn layer(self) -> usize {
+        match self {
+            Node::Gap { layer, .. } | Node::Site { layer, .. } | Node::Branch { layer, .. } => layer,
+        }
+    }
+}
+
 impl SearchCtx<'_> {
     /// Width of the wire at p: necked down near narrow end pads.
     fn width_at(&self, p: V) -> f64 {
@@ -435,7 +443,8 @@ impl Router<'_> {
         let (src_vertices, tgt_vertices) = (self.tree_vertices(net, &src_wires), self.tree_vertices(net, &tgt_wires));
         let (src_branches, tgt_branches) = if new_vias { (self.branch_chords(net, &src_wires), self.branch_chords(net, &tgt_wires)) } else { Default::default() };
         let goal_points: Vec<V> = tgt_vertices.iter().map(|&(s, _)| self.sites.pts[s]).chain(tgt_branches.iter().map(|&(l, w, i, _)| self.branch_point(l, w, i))).collect();
-        // the least length still to go from where a move passes
+        // the least (priced) length still to go from where a move passes
+        let cheapest = (0..self.tris.len()).map(|tl| self.layer_cost(net, tl)).fold(f64::INFINITY, f64::min);
         let heuristic = |pass: Pass| -> f64 {
             if to_plane {
                 return 0.0;
@@ -444,13 +453,14 @@ impl Router<'_> {
                 Pass::Portal(l, r) => point_seg_dist(*c, l, r),
                 Pass::Point(p) => c.dist(p),
             };
-            target_anchors.iter().chain(goal_points.iter()).map(to).fold(f64::INFINITY, f64::min)
+            cheapest * target_anchors.iter().chain(goal_points.iter()).map(to).fold(f64::INFINITY, f64::min)
         };
         let mut branches: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::default();
         for &(l, w, i, ti) in &tgt_branches {
             branches.entry((l, ti)).or_default().push((w, i));
         }
         let ctx = SearchCtx { branches, ..ctx };
+        let cost = |tl: usize| self.layer_cost(net, tl);
 
         // the cheapest way to every node found: (cost, the expanded node it comes from, an
         // index into `settled`, NONE for a start; its state). The cost of a way is its
@@ -491,7 +501,7 @@ impl Router<'_> {
                         // the pad's side must hold the wire, as every edge it crosses
                         let Some(pen) = self.edge_penalty(*tl, e, &ins, &mut cache) else { continue };
                         let (l, r) = self.portal(*tl, e, g, into, who, ins.half);
-                        let band = Band::at(c, 0.0).through(&mut portals, l, r);
+                        let band = Band::at(c, 0.0, cost(*tl)).through(&mut portals, l, r);
                         start(node, band, pen, Pass::Portal(l, r), Step::PadStart(pi), &mut heap, &portals);
                     }
                 }
@@ -501,11 +511,11 @@ impl Router<'_> {
         // node's site comes when it is placed)
         for &(site, layer) in &src_vertices {
             let p = self.sites.pts[site];
-            start(Node::Site { site, layer, changed: true }, Band::at(p, 0.0), 0.0, Pass::Point(p), Step::Node { site, layer }, &mut heap, &portals);
+            start(Node::Site { site, layer, changed: true }, Band::at(p, 0.0, cost(layer)), 0.0, Pass::Point(p), Step::Node { site, layer }, &mut heap, &portals);
         }
         for &(layer, wire, step, _) in &src_branches {
             let p = self.branch_point(layer, wire, step);
-            start(Node::Branch { layer, wire, step }, Band::at(p, 0.0), 0.0, Pass::Point(p), Step::Node { site: usize::MAX, layer }, &mut heap, &portals);
+            start(Node::Branch { layer, wire, step }, Band::at(p, 0.0, cost(layer)), 0.0, Pass::Point(p), Step::Node { site: usize::MAX, layer }, &mut heap, &portals);
         }
 
         enum Goal {
@@ -607,7 +617,7 @@ impl Router<'_> {
                 }
                 let nb = match pass {
                     Pass::Portal(l, r) => band.through(&mut portals, l, r),
-                    Pass::Point(p) => Band::at(p, band.to(&portals, p)),
+                    Pass::Point(p) => Band::at(p, band.to(&portals, p), cost(next.layer())),
                 };
                 let np = pen0 + pen;
                 // into a target pad, the wire is finished: its whole length, to the pad's anchor

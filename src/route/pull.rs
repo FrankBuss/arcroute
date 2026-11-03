@@ -14,10 +14,11 @@ pub(super) struct Portals(Vec<(V, V, u32)>);
 /// A partial path pulled tight, as the funnel algorithm keeps it while it goes on portal by
 /// portal: its length up to its last bend that later portals cannot move (the apex), and the
 /// funnel's left and right tips (each a point with the portal it lies at); `head` is the
-/// newest portal.
+/// newest portal; `cost` the price of a millimetre of it. `len` is priced.
 #[derive(Clone, Copy)]
 pub(super) struct Band {
     len: f64,
+    cost: f64,
     apex: V,
     left: (V, u32),
     right: (V, u32),
@@ -25,9 +26,9 @@ pub(super) struct Band {
 }
 
 impl Band {
-    /// A band ending at p, `len` long.
-    pub(super) fn at(p: V, len: f64) -> Band {
-        Band { len, apex: p, left: (p, NONE), right: (p, NONE), head: NONE }
+    /// A band ending at p, `len` long (priced), on a layer where a millimetre costs `cost`.
+    pub(super) fn at(p: V, len: f64, cost: f64) -> Band {
+        Band { len, cost, apex: p, left: (p, NONE), right: (p, NONE), head: NONE }
     }
 
     /// The portals of this band after portal `k`, oldest first.
@@ -65,7 +66,7 @@ impl Band {
                 }
             }
             if let Some(tip) = bend {
-                self.len += self.apex.dist(tip.0);
+                self.len += self.cost * self.apex.dist(tip.0);
                 (self.apex, self.left, self.right) = (tip.0, tip, tip);
                 // (a bend at the end point ends the band)
                 queue = if tip.1 == NONE { Vec::new() } else { self.after(all, tip.1) };
@@ -85,19 +86,19 @@ impl Band {
         Band { head, ..*self }.advance(all, vec![(l, r, head)], None)
     }
 
-    /// The least length the band can have up to its last portal.
+    /// The least (priced) length the band can have up to its last portal.
     pub(super) fn least(&self, all: &Portals) -> f64 {
         if self.head == NONE {
             return self.len;
         }
         let (l, r, _) = all.0[self.head as usize];
-        self.len + point_seg_dist(self.apex, l, r)
+        self.len + self.cost * point_seg_dist(self.apex, l, r)
     }
 
-    /// The length of the band ended at p.
+    /// The (priced) length of the band ended at p.
     pub(super) fn to(&self, all: &Portals, p: V) -> f64 {
         let b = self.advance(all, vec![(p, p, NONE)], Some(p));
-        b.len + b.apex.dist(p)
+        b.len + b.cost * b.apex.dist(p)
     }
 }
 
@@ -112,7 +113,7 @@ mod tests {
     fn pulled_tight() {
         let mut all = Portals::default();
         // portals across a corridor along x, the last one narrowed from below by a post
-        let mut b = Band::at(v(0.0, 0.0), 0.0);
+        let mut b = Band::at(v(0.0, 0.0), 0.0, 1.0);
         for x in 1..5 {
             let low = if x == 2 { 0.5 } else { -1.0 };
             b = b.through(&mut all, v(x as f64, 1.0), v(x as f64, low));

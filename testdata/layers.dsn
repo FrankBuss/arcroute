@@ -1,0 +1,64 @@
+(pcb layers
+  (resolution um 10)
+  (unit um)
+  (structure
+    (layer F.Cu
+      (type signal)
+      (property
+        (index 0)
+      )
+    )
+    (layer B.Cu
+      (type signal)
+      (property
+        (index 1)
+      )
+    )
+    (boundary
+      (path pcb 0  0 0  40000 0  40000 -10000  0 -10000  0 0)
+    )
+    (via "Via[0-1]_700:350_um")
+    (rule
+      (width 250)
+      (clearance 200)
+      (clearance 300 (type wire_area))
+    )
+  )
+  (placement
+    (component one
+      (place A1 5000 -3000 front 0)
+      (place A2 35000 -3000 front 0)
+      (place B1 5000 -7000 front 0)
+      (place B2 35000 -7000 front 0)
+    )
+  )
+  (library
+    (image one
+      (pin Rect[T]Pad_600x600_um 1 0 0)
+    )
+    (padstack Rect[T]Pad_600x600_um
+      (shape (rect F.Cu -300 -300 300 300))
+      (attach off)
+    )
+    (padstack "Via[0-1]_700:350_um"
+      (shape (circle F.Cu 700))
+      (shape (circle B.Cu 700))
+      (attach off)
+    )
+  )
+  (network
+    (net P
+      (pins A1-1 A2-1)
+    )
+    (net S
+      (pins B1-1 B2-1)
+    )
+    (class power P
+      (rule
+        (width 250)
+      )
+    )
+  )
+  (wiring
+  )
+)

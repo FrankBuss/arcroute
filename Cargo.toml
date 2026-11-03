@@ -13,6 +13,7 @@ anyhow = "1"
 ordered-float = "4"
 rustc-hash = "2"
 rayon = "1"
+i_overlay = "9.1"
 
 [profile.release]
 debug = 1

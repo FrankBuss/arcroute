@@ -1,8 +1,10 @@
 mod band;
 mod board;
 mod cache;
+mod config;
 mod dsn;
 mod embed;
+mod fill;
 mod geom;
 mod route;
 mod rules;
@@ -96,6 +98,9 @@ enum Cmd {
         /// seed of the negotiation's random order and rip-up factors
         #[arg(long, default_value_t = route::RouteParams::default().seed)]
         seed: u64,
+        /// configuration file: wire cost per layer and net, layers to fill (`config`)
+        #[arg(long, short = 'c')]
+        config: Option<PathBuf>,
     },
 }
 
@@ -304,8 +309,12 @@ fn main() -> Result<()> {
             }
             write(&out, s.finish())
         }
-        Cmd::Route { dsn, svg: svg_out, pitch, only, via_cost, plane_via_cost, out, spread: widths, max_passes, time_budget, ripup_cost, history_cost, seed, improve, backtrack } => {
+        Cmd::Route { dsn, svg: svg_out, pitch, only, via_cost, plane_via_cost, out, spread: widths, max_passes, time_budget, ripup_cost, history_cost, seed, improve, backtrack, config } => {
             let (d, b) = load(&dsn)?;
+            let cfg = match &config {
+                Some(p) => config::Config::load(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?, &d, &b)?,
+                None => config::Config::default(),
+            };
             let t0 = Instant::now();
             let (sites, tris) = setup(&b, pitch)?;
             println!("{} via sites", sites.pts.len());
@@ -313,7 +322,7 @@ fn main() -> Result<()> {
                 println!("layer {}: {}", b.layers[t.layer].name, t.stats());
             }
             println!("setup {:?}", t0.elapsed());
-            let params = route::RouteParams { via_cost, plane_via_cost, ripup_cost, history_cost, seed, time_budget, backtrack_budget: backtrack, ..Default::default() };
+            let params = route::RouteParams { via_cost, plane_via_cost, ripup_cost, history_cost, seed, time_budget, backtrack_budget: backtrack, layer_cost: cfg.cost.clone(), ..Default::default() };
             let mut r = route::Router::new(&b, tris, sites, params);
             r.build_connections(&nets(&b, only.as_deref()));
             r.sort_connections();
@@ -337,13 +346,19 @@ fn main() -> Result<()> {
                 emb = spread(&b, &r, emb, widths);
                 println!("spread in {:?}", t3.elapsed());
             }
+            let t4 = Instant::now();
+            let fills: Vec<fill::Fill> = cfg.fill.iter().flat_map(|&l| fill::fill(&b, &emb, l)).collect();
+            if !cfg.fill.is_empty() {
+                println!("filled {} nets on {} layers in {:?}", fills.len(), cfg.fill.len(), t4.elapsed());
+            }
             if let Some(out) = &out {
-                write(out, ses::write_ses(&d, &b, &emb))?;
+                write(out, ses::write_ses(&d, &b, &emb, &fills))?;
             }
             if let Some(out) = &svg_out {
                 let (lo, hi) = b.outline.bbox();
                 let mut s = svg::Svg::new(lo, hi);
                 svg::draw_board(&mut s, &b, None);
+                svg::draw_fills(&mut s, &fills);
                 svg::draw_embedding(&mut s, &b, &emb);
                 write(out, s.finish())?;
             }
@@ -360,9 +375,16 @@ mod regression {
 
     /// Route a test board and lay it: the board, the open connections and the embedding.
     fn route(dsn: &str) -> (board::Board, usize, embed::Embedding) {
-        let (_, b) = load(Path::new(dsn)).unwrap();
+        route_with(dsn, None)
+    }
+
+    /// Route a test board with a configuration (its text).
+    fn route_with(dsn: &str, config: Option<&str>) -> (board::Board, usize, embed::Embedding) {
+        let (d, b) = load(Path::new(dsn)).unwrap();
         let (sites, tris) = setup(&b, 1.0).unwrap();
-        let mut r = route::Router::new(&b, tris, sites, route::RouteParams::default());
+        let cfg = config.map(|c| config::Config::load(c, &d, &b).unwrap()).unwrap_or_default();
+        let params = route::RouteParams { layer_cost: cfg.cost, ..Default::default() };
+        let mut r = route::Router::new(&b, tris, sites, params);
         r.build_connections(&nets(&b, None));
         r.sort_connections();
         r.negotiate(MAX_PASSES);
@@ -374,6 +396,50 @@ mod regression {
         let open = r.open_count();
         drop(r);
         (b, open, emb)
+    }
+
+    /// A net whose wire costs three times as much on the top layer takes the bottom layer for
+    /// a long run (two vias are cheaper), the other net stays on top.
+    #[test]
+    fn layer_cost() {
+        let (b, open, emb) = route_with("testdata/layers.dsn", Some("(arcroute (layer F.Cu (cost 3 power)))"));
+        assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
+        let on = |net: &str, layer: &str| -> f64 {
+            let li = b.layer_id(layer).unwrap();
+            emb.wires.iter().filter(|w| b.nets[w.who.net].name == net).flat_map(|w| &w.pieces).filter(|p| p.layer == li).map(|p| p.pts.windows(2).map(|s| s[0].dist(s[1])).sum::<f64>()).sum()
+        };
+        assert!(on("P", "B.Cu") > 25.0 && on("P", "F.Cu") < 5.0, "P: {} mm on top, {} mm on the bottom", on("P", "F.Cu"), on("P", "B.Cu"));
+        assert!(on("S", "B.Cu") == 0.0, "S takes the bottom layer");
+    }
+
+    /// The copper of a filled layer grows into all its free room, keeping the clearances:
+    /// between the fills of two nets, from a fill to the other net's wire, and from the board's
+    /// edge; each fill holds its net's copper.
+    #[test]
+    fn fill_keeps_clearances() {
+        let (d, b) = load(Path::new("testdata/layers.dsn")).unwrap();
+        let (_, open, emb) = route_with("testdata/layers.dsn", Some("(arcroute (layer F.Cu (cost 3 power)))"));
+        assert_eq!(open, 0);
+        let top = b.layer_id("F.Cu").unwrap();
+        let cfg = config::Config::load("(arcroute (layer F.Cu (fill)))", &d, &b).unwrap();
+        assert_eq!(cfg.fill, vec![top]);
+        let fills = fill::fill(&b, &emb, top);
+        let names: Vec<&str> = fills.iter().map(|f| b.nets[f.net].name.as_str()).collect();
+        assert_eq!(names, ["P", "S"]);
+        // one piece of copper: the cells of a net merge without seams
+        assert_eq!(fills[1].shapes.len(), 1);
+        let edges = |f: &fill::Fill| -> Vec<(geom::V, geom::V)> { f.shapes.iter().flatten().flat_map(|c| (0..c.len()).map(move |i| (c[i], c[(i + 1) % c.len()]))).collect() };
+        let (p, s) = (edges(&fills[0]), edges(&fills[1]));
+        let apart = p.iter().flat_map(|e| s.iter().map(move |f| geom::seg_seg_dist(e.0, e.1, f.0, f.1))).fold(f64::INFINITY, f64::min);
+        assert!(apart >= 0.2, "fills {} mm apart", apart);
+        let wire: Vec<(geom::V, geom::V)> = emb.wires.iter().filter(|w| b.nets[w.who.net].name == "S").flat_map(|w| &w.pieces).flat_map(|pc| pc.pts.windows(2).map(|x| (x[0], x[1]))).collect();
+        let to_wire = p.iter().flat_map(|e| wire.iter().map(move |f| geom::seg_seg_dist(e.0, e.1, f.0, f.1))).fold(f64::INFINITY, f64::min);
+        assert!(to_wire >= 0.2 + 0.125, "P's fill {} mm from S's wire centre", to_wire);
+        let to_edge = p.iter().chain(&s).map(|e| b.outline.edge_dist(e.0)).fold(f64::INFINITY, f64::min);
+        assert!(to_edge >= 0.3, "a fill {} mm from the board's edge", to_edge);
+        // S's fill takes the free room: most of the board's lower half
+        let area: f64 = fills[1].shapes.iter().map(|sh| geom::signed_area(&sh[0]).abs() - sh[1..].iter().map(|h| geom::signed_area(h).abs()).sum::<f64>()).sum();
+        assert!(area > 150.0, "S's fill only {} mm2", area);
     }
 
     /// A wire from the middle one of three fine pitch pads leaves it straight along the pad,
@@ -519,7 +585,7 @@ mod regression {
         assert_eq!((open, embed::unconnected(&b, &emb)), (0, 0));
         let f = b.nets.iter().position(|n| n.name == "F").unwrap();
         assert!(emb.wires.iter().all(|w| w.who.net != f || w.pieces.is_empty()));
-        assert!(ses::write_ses(&d, &b, &emb).contains("(wire (path F.Cu 2000 20000 -20000 100000 -20000))"));
+        assert!(ses::write_ses(&d, &b, &emb, &[]).contains("(wire (path F.Cu 2000 20000 -20000 100000 -20000))"));
     }
 
     /// An arc ending in a pad of its net goes out as a polygon tangent to it from outside
@@ -534,7 +600,7 @@ mod regression {
         let who = board::Who { net: pad.net.unwrap(), ends: [board::NO_PAD; 2] };
         let piece = embed::Piece { layer: pad.shapes[0].0, width: 0.25, pts, arcs: vec![arc] };
         let emb = embed::Embedding { wires: vec![embed::WireGeom { who, pieces: vec![piece], vias: Vec::new() }], failed: Vec::new(), steiner: Vec::new() };
-        let ses = ses::write_ses(&d, &b, &emb);
+        let ses = ses::write_ses(&d, &b, &emb, &[]);
         assert!(ses.contains("(wire (path") && !ses.contains("qarc"));
         // every corner of the written path keeps the radius from the centre
         let line = ses.lines().find(|l| l.contains("(wire (path")).unwrap();

@@ -22,7 +22,27 @@ room, default 2; 0 = none), `--via-cost` (mm of trace a via is worth, default 12
 short and shares a via only with pads close by), `--time-budget` and
 `--max-passes` (of the negotiation), `--backtrack SECONDS` (placing the connections the
 negotiation left open, default 120), `--ripup-cost`, `--history-cost`, `--seed`, `--pitch` (via
-lattice), `--only TEXT` (route only nets whose name contains TEXT).
+lattice), `--only TEXT` (route only nets whose name contains TEXT), `-c FILE` (the board's
+configuration, below).
+
+## Configuration
+
+What a board wants beyond its rules, the DSN does not carry. A configuration file (an
+s-expression like the DSN, `--config`) gives it:
+
+```
+(arcroute
+  (layer PWR (cost 3) (cost 1 +3V3 +5V +1V1 +1V8) (fill))
+  (layer F.Cu (cost 2 +3V3 +5V +1V1 +1V8))
+  (layer B.Cu (cost 2 +3V3 +5V +1V1 +1V8)))
+```
+
+- `(cost F)` on a layer: a millimetre of wire there costs F times its length, for every net;
+  `(cost F NAME...)` for the nets named (net or class names; it wins over the layer's own). A
+  net's cost is 1 where nothing names it. The search prices every layer's part of the rubber
+  band at its cost, and so does the board's cost in the improvement passes: above, the supplies
+  take a via down to the power layer for a run longer than its vias cost, other nets keep off it.
+- `(fill)`: the layer's copper grows into its free room (step 13).
 
 ## Design rules
 
@@ -50,7 +70,8 @@ rounding. The verification checks the result against the rules without that marg
    wire to via, wire to wire, wire to outline, via to obstacle) come from one place. A pad whose
    padstack has a rule of its own asks for that clearance, and no typed clearance names it (the
    object beside it keeps its class's default): `scripts/dsn_export.py` writes KiCad connector
-   pads so, which KiCad's custom rules for SMD pads do not name either. Pads narrower
+   pads so, which KiCad's custom rules for SMD pads do not name either (with the class
+   clearance, or `--connector UM` where a project's rule does name them). Pads narrower
    than the class width get a neck width: the widest wire that leaves them straight and keeps its
    clearance from the pads beside them and from wires as wide leaving those. A pad whose centre
    is too close to other copper for its neck gets an anchor: the nearest point of the pad that
@@ -192,11 +213,24 @@ rounding. The verification checks the result against the rules without that marg
    extra of theirs (each the least of the copper at its portals). The embedding is redone with
    these extras; every wire that is then not laid or in violation takes the extra back from all
    the copper along it, and the embedding is redone, until no wire is.
-13. **SES** (`ses.rs`): wires as paths and arcs (qarc, at most a quarter circle each) per layer,
+13. **Fill** (`fill.rs`, layers with `(fill)` in the configuration): every net takes the part of
+   the layer nearer to its copper than to other copper, so that only the gaps between nets stay
+   free, as on a board made by isolation milling. The copper is sampled finely (wires and vias
+   as centre points with their half width or radius, pads and fixed wiring as outline points); a
+   point p in the Voronoi cell of a point a of net A is filled when `|pb| - r_b >= |pa| - r_a + g`
+   for every point b of another net (g: the clearance from a wire of A to b's copper, at least
+   the wire-to-wire one of the two nets). The distances to sampled copper are 1-Lipschitz, so
+   two fills are at least g apart and a fill keeps g from other copper. Each condition is the
+   convex side of a hyperbola branch; the tangent at its vertex bounds it from the safe side, so
+   the cells are clipped by half-planes. The cells of a net are merged, the board's edge band and
+   the keepouts and netless copper with their clearance cut out (`i_overlay`), and parts cut off
+   from the net's copper dropped.
+14. **SES** (`ses.rs`): wires as paths and arcs (qarc, at most a quarter circle each) per layer,
    and vias; a run within 2 um of straight (the rounding margin) is written straight, an arc too,
    and an arc ending in a pad of its net goes out as a polygon tangent to it from outside, within
    the tolerance (KiCad reports an arc ending in a pad unconnected). The fixed wiring goes out as
-   it came in.
+   it came in, the fills as polygon wires with their holes as windows (`ses_check.py` makes
+   them zones of their net).
 
 ## Sources
 

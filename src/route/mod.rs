@@ -35,11 +35,13 @@ pub struct RouteParams {
     /// seconds for placing the open connections by backtracking, each time (`backtrack`)
     pub backtrack_budget: f64,
     pub seed: u64,
+    /// the cost of a millimetre of wire per net and layer (`Config::cost`; empty: 1)
+    pub layer_cost: Vec<Vec<f64>>,
 }
 
 impl Default for RouteParams {
     fn default() -> Self {
-        RouteParams { via_cost: 12.0, plane_via_cost: 2.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, backtrack_budget: 120.0, seed: 1 }
+        RouteParams { via_cost: 12.0, plane_via_cost: 2.0, ripup_cost: 3.0, history_cost: 0.5, max_expansions: 150_000, time_budget: 240.0, backtrack_budget: 120.0, seed: 1, layer_cost: Vec::new() }
     }
 }
 
@@ -59,7 +61,7 @@ pub struct Conn {
     given_up: bool,
     /// straight distance of the connection
     straight: f64,
-    /// geometric length of the routed sketch path
+    /// length of the routed sketch path, priced per layer (`layer_cost`)
     len: f64,
     /// random factor of this pass (Freerouting randomizes the rip-up price from pass 4 on)
     rand: f64,
@@ -155,6 +157,7 @@ struct Found {
     gaps: Vec<(usize, usize, usize, f64)>,
     /// the wire as copper the search priced the gaps for (ending at the connection's pads)
     who: Who,
+    /// its length, priced per layer
     geo_len: f64,
     /// the new branch nodes it starts or ends at (their sites come when they are placed):
     /// (layer, wire split, its step before)
@@ -308,6 +311,11 @@ impl<'a> Router<'a> {
     /// The cost of a via of `net`.
     pub(super) fn via_cost(&self, net: usize) -> f64 {
         if self.board.nets[net].plane_layers.is_empty() { self.params.via_cost } else { self.params.plane_via_cost }
+    }
+
+    /// The cost of a millimetre of wire of `net` on signal layer `tl`.
+    pub(super) fn layer_cost(&self, net: usize, tl: usize) -> f64 {
+        self.params.layer_cost.get(net).map_or(1.0, |c| c[self.tris[tl].layer])
     }
 
     /// Connections without a wire.

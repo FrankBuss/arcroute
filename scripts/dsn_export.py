@@ -1,7 +1,7 @@
 """Export a KiCad board as a Specctra DSN for arcroute.
 
 usage: env -u DISPLAY <kicad AppImage> python3.11 dsn_export.py board.kicad_pcb out.dsn
-           [--power LAYER ...] [--protect NET ...] [--typed TYPE=UM ...]
+           [--power LAYER ...] [--protect NET ...] [--typed TYPE=UM ...] [--connector UM]
 
 - the NPTH holes become keepout circles of their drill diameter at their places on every copper
   layer (KiCad exports them as circles of the pad size)
@@ -12,6 +12,8 @@ usage: env -u DISPLAY <kicad AppImage> python3.11 dsn_export.py board.kicad_pcb 
 - connector pads (KiCad pad type "Connector") are no SMD pads to KiCad's custom rules, so
   they and the wires beside them keep their net classes' clearances: their pins get padstacks
   with a rule of their own (the pad's class clearance), which no typed clearance names
+- --connector UM: that rule's clearance instead, for rules that do name connector pads (e.g.
+  a through-hole pad rule with the condition Pad_Type != 'SMD')
 """
 import re
 import sys
@@ -19,7 +21,7 @@ import sys
 import pcbnew
 
 src, dst = sys.argv[1], sys.argv[2]
-opts = {'--power': [], '--protect': [], '--typed': []}
+opts = {'--power': [], '--protect': [], '--typed': [], '--connector': []}
 mode = None
 for a in sys.argv[3:]:
     if a in opts:
@@ -58,7 +60,8 @@ conn = {}
 for fp in board.GetFootprints():
     for pad in fp.Pads():
         if pad.GetAttribute() == pcbnew.PAD_ATTRIB_CONN:
-            conn[(fp.GetReference(), pad.GetNumber())] = round(pad.GetOwnClearance(pad.GetLayer()) / 1000)
+            own = int(opts['--connector'][0]) if opts['--connector'] else round(pad.GetOwnClearance(pad.GetLayer()) / 1000)
+            conn[(fp.GetReference(), pad.GetNumber())] = own
 # the image of every component reference
 image_of = {}
 for m in re.finditer(r'\(component ("[^"]*"|\S+)\s*\n((?:\s*\(place [^\n]*\n)+)', t):

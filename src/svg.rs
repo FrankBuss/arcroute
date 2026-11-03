@@ -34,6 +34,12 @@ impl Svg {
         let _ = writeln!(self.body, "<path d=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.4}\" opacity=\"{}\"/>", d, fill, stroke, width, opacity);
     }
 
+    /// A shape with holes (its outline, then the holes; filled even-odd).
+    pub fn shape(&mut self, contours: &[Vec<V>], fill: &str, opacity: f64) {
+        let d: String = contours.iter().map(|c| path_data(c) + "Z ").collect();
+        let _ = writeln!(self.body, "<path d=\"{}\" fill=\"{}\" fill-rule=\"evenodd\" opacity=\"{}\"/>", d, fill, opacity);
+    }
+
     pub fn line(&mut self, a: V, b: V, stroke: &str, width: f64, opacity: f64) {
         let _ = writeln!(
             self.body,
@@ -79,6 +85,15 @@ impl Svg {
             h + 2.0,
             self.body
         )
+    }
+}
+
+/// Draw the fills, faintly in their layer's colour.
+pub fn draw_fills(s: &mut Svg, fills: &[crate::fill::Fill]) {
+    for f in fills {
+        for shape in &f.shapes {
+            s.shape(shape, LAYER_COLORS[f.layer % LAYER_COLORS.len()], 0.45);
+        }
     }
 }
 

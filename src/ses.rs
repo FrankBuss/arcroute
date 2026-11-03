@@ -3,6 +3,7 @@
 use crate::board::Board;
 use crate::dsn::{Dsn, Shape};
 use crate::embed::Embedding;
+use crate::fill::Fill;
 use crate::geom::V;
 use std::fmt::Write;
 
@@ -52,6 +53,15 @@ fn simplify(pts: &[V], tol: f64) -> Vec<V> {
     left
 }
 
+/// A closed polygon without the points within `TOL` of the line through their neighbours.
+fn ring(c: &[V]) -> Vec<V> {
+    let mut closed = c.to_vec();
+    closed.push(c[0]);
+    let mut out = simplify(&closed, TOL);
+    out.pop();
+    out
+}
+
 /// An arc around c of radius r through the points `pts` (in order) as a polygon outside it,
 /// tangent to it at its ends and between, within `TOL` of it: it keeps from the copper the arc
 /// bends around at least the arc's distance.
@@ -77,7 +87,9 @@ fn sagitta(c: V, pts: &[V]) -> f64 {
     if sweep >= std::f64::consts::PI { r } else { crate::geom::sagitta(r, pts[0].dist(pts[pts.len() - 1])) }
 }
 
-pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding) -> String {
+/// The session: the routes of the embedding, the fixed wiring and the fills, each fill shape as
+/// a polygon wire with its holes as windows.
+pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding, fills: &[Fill]) -> String {
     let mut s = String::new();
     let name = std::path::Path::new(&d.name).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| d.name.clone());
     let _ = writeln!(s, "(session {}", q(&name));
@@ -149,10 +161,22 @@ pub fn write_ses(d: &Dsn, b: &Board, emb: &Embedding) -> String {
     for (ni, net) in b.nets.iter().enumerate() {
         let wires: Vec<&crate::embed::WireGeom> = emb.wires.iter().filter(|w| w.who.net == ni && (!w.pieces.is_empty() || !w.vias.is_empty())).collect();
         let (fw, fv): (Vec<_>, Vec<_>) = (fixed_wires.iter().filter(|w| w.net == net.name).collect(), fixed_vias.iter().filter(|v| v.net == net.name).collect());
-        if wires.is_empty() && fw.is_empty() && fv.is_empty() {
+        let grown: Vec<&Fill> = fills.iter().filter(|f| f.net == ni).collect();
+        if wires.is_empty() && fw.is_empty() && fv.is_empty() && grown.is_empty() {
             continue;
         }
         let _ = writeln!(s, "      (net {}", q(&net.name));
+        for f in grown {
+            let lname = q(&b.layers[f.layer].name);
+            let polygon = |c: &[V]| ring(c).iter().fold(format!("(polygon {} 0", lname), |mut line, p| {
+                let _ = write!(line, " {} {}", u(p.x), u(p.y));
+                line
+            }) + ")";
+            for shape in &f.shapes {
+                let windows: String = shape[1..].iter().map(|h| format!(" (window {})", polygon(h))).collect();
+                let _ = writeln!(s, "        (wire {}{})", polygon(&shape[0]), windows);
+            }
+        }
         for w in fw {
             let mut line = format!("        (wire (path {} {}", q(&w.layer), u(w.width));
             for p in &w.pts {
