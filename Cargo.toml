@@ -3,7 +3,7 @@ name = "arcroute"
 version = "0.1.0"
 edition = "2021"
 description = "Topological PCB autorouter (rubber-band sketch, arcs) with Specctra DSN in / SES out"
-license = "MIT"
+license = "BSD-2-Clause"
 
 [dependencies]
 spade = "2.15"
